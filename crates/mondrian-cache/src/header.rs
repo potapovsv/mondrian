@@ -83,6 +83,7 @@ pub(crate) fn scalar_key(value: &ScalarValue) -> ScalarKey {
         ScalarValue::Boolean(value) => ScalarKey::Boolean(*value),
         ScalarValue::Integer(value) => ScalarKey::Integer(*value),
         ScalarValue::Number(value) => ScalarKey::Number(value.normalize().to_string()),
+        ScalarValue::NonFinite(value) => ScalarKey::Number(value.to_string()),
         ScalarValue::String(value) => ScalarKey::String(value.clone()),
     }
 }

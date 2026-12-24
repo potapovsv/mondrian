@@ -270,15 +270,19 @@ async fn highest_solve_order_is_expanded_first() {
 
 #[tokio::test]
 async fn self_referencing_members_report_recursion() {
-    let error = sales()
-        .await
-        .execute(
-            "WITH MEMBER [Measures].[A] AS '[Measures].[A] + 1' \
-             SELECT {[Measures].[A]} ON COLUMNS FROM [Sales]",
-        )
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("recursion"), "{error}");
+    let connection = sales().await;
+    // The second formula nests the longest chain of evaluation steps on every level.
+    for formula in [
+        "[Measures].[A] + 1",
+        "IIF(1 = 1, Sum({[Time].[1997]}, [Measures].[A] + 1), 0)",
+    ] {
+        let query = format!(
+            "WITH MEMBER [Measures].[A] AS '{formula}' \
+             SELECT {{[Measures].[A]}} ON COLUMNS FROM [Sales]"
+        );
+        let error = connection.execute(&query).await.unwrap_err();
+        assert!(error.to_string().contains("recursion"), "{error}");
+    }
 }
 
 #[tokio::test]
@@ -399,4 +403,528 @@ async fn members_are_ordered_by_typed_keys_and_ordinals() {
         customers.contains("CONCAT(`h`.`fname`, ' ', `h`.`lname`) AS `o3`"),
         "{customers}"
     );
+}
+
+#[tokio::test]
+async fn previous_and_next_members_cross_parents() {
+    let connection = sales().await;
+    for (expression, expected) in [
+        (
+            "[Time].[1997].[Q4].[10].PrevMember",
+            "[Time].[1997].[Q1].[2]",
+        ),
+        (
+            "[Time].[1997].[Q4].[10].NextMember",
+            "[Time].[1998].[Q1].[1]",
+        ),
+        ("[Time].[1998].[Q1].[2].Lag(3)", "[Time].[1997].[Q1].[2]"),
+        ("[Time].[1997].[Q1].[1].Lead(4)", "[Time].[1998].[Q1].[2]"),
+        ("[Time].[1998].[Q1].Lag(0)", "[Time].[1998].[Q1]"),
+        // Siblings still share a parent.
+        (
+            "[Time].[1998].[Q1].[2].FirstSibling",
+            "[Time].[1998].[Q1].[1]",
+        ),
+        (
+            "[Time].[1997].[Q1].[1].LastSibling",
+            "[Time].[1997].[Q1].[2]",
+        ),
+        ("[Time].[1997].[Q1].[1].PrevMember", ""),
+        ("[Time].[1998].NextMember", ""),
+    ] {
+        assert_eq!(
+            row_names(&connection, &format!("{{{expression}}}")).await,
+            [expected],
+            "{expression}"
+        );
+    }
+}
+
+/// A measure that is null in 1997 Q4 and grows with the other quarters.
+const SCORE: &str = "CASE [Time].CurrentMember.UniqueName \
+     WHEN \"[Time].[1997].[Q1]\" THEN 1 WHEN \"[Time].[1998].[Q1]\" THEN 2 ELSE NULL END";
+
+#[tokio::test]
+async fn empty_values_sort_below_all_others() {
+    let connection = sales().await;
+    let (low, high, empty) = (
+        "[Time].[1997].[Q1]",
+        "[Time].[1998].[Q1]",
+        "[Time].[1997].[Q4]",
+    );
+    let set = "[Time].[Quarter].Members";
+    for (expression, expected) in [
+        (
+            format!("Order({set}, {SCORE}, BDESC)"),
+            vec![high, low, empty],
+        ),
+        (
+            format!("Order({set}, {SCORE}, BASC)"),
+            vec![empty, low, high],
+        ),
+        (format!("TopCount({set}, 2, {SCORE})"), vec![high, low]),
+        (format!("BottomCount({set}, 2, {SCORE})"), vec![empty, low]),
+        (format!("TopSum({set}, 3, {SCORE})"), vec![high, low]),
+    ] {
+        assert_eq!(row_names(&connection, &expression).await, expected);
+    }
+}
+
+#[tokio::test]
+async fn division_follows_floating_point_rules() {
+    let connection = sales().await;
+    // The first six cases are FunctionTest.testDivide.
+    for (formula, expected) in [
+        ("-2 / NULL", "Infinity"),
+        ("1 / NULL", "Infinity"),
+        ("0 / 0", "NaN"),
+        ("-3 / (2 - 2)", "-Infinity"),
+        ("NULL / 1", ""),
+        ("NULL / NULL", ""),
+        ("1 / 0 + 5", "Infinity"),
+        ("1 / 0 - 1 / 0", "NaN"),
+        ("-(1 / 0)", "-Infinity"),
+        ("1 / (1 / 0)", "0"),
+        ("Sum({[Time].[1997], [Time].[1998]}, 1 / 0)", "Infinity"),
+        ("Max({[Time].[1997], [Time].[1998]}, 1 / 0)", "Infinity"),
+        // FunctionTest.testNeInfinity
+        ("IIF((1 / 0) <> (1 / 0), \"yes\", \"no\")", "no"),
+        ("IIF((0 / 0) = (0 / 0), \"yes\", \"no\")", "no"),
+        ("IIF(1 / 0 > 1000, \"yes\", \"no\")", "yes"),
+        ("IIF(0 / 0 < 1, \"yes\", \"no\")", "no"),
+    ] {
+        let value = value_at(&connection, formula, "[Time].[1997]").await;
+        assert_eq!(value.to_string(), expected, "{formula}");
+    }
+}
+
+/// SQL that a cell needs, taken from the error of the unusable connection.
+async fn cell_sql(measure: &str, formula: &str) -> String {
+    let connection = connection();
+    for (dimension, members) in [
+        ("Gender", &[&["F", "F"][..], &["M", "M"]][..]),
+        ("Marital Status", &[&["M", "M"], &["S", "S"]]),
+    ] {
+        load(&connection, "Sales", dimension, &[members]).await;
+    }
+    load(&connection, "Sales", "Time", &[&[&["1997", "1997"]]]).await;
+    let query = format!(
+        "WITH MEMBER [Gender].[X] AS '{formula}' \
+         SELECT {{{measure}}} ON COLUMNS, {{[Gender].[X]}} ON ROWS FROM [Sales]"
+    );
+    let error = connection.execute(&query).await.unwrap_err().to_string();
+    let (_, sql) = error.split_once("SQL: ").expect(&error);
+    sql.to_owned()
+}
+
+#[tokio::test]
+async fn aggregate_counts_the_union_of_its_members() {
+    let genders = "Aggregate({[Gender].[F], [Gender].[M], [Gender].[F]})";
+    let sql = cell_sql("[Measures].[Customer Count]", genders).await;
+    assert!(sql.contains("COUNT(DISTINCT `f`.`customer_id`)"), "{sql}");
+    assert!(
+        sql.contains("((`d1`.`gender` = 'F') OR (`d1`.`gender` = 'M'))")
+            || sql.contains("((`d2`.`gender` = 'F') OR (`d2`.`gender` = 'M'))"),
+        "{sql}"
+    );
+    assert!(sql.contains("`the_year` = '1997'"), "{sql}");
+
+    let pairs = "Aggregate({[Gender].[F]} * {[Marital Status].[M]})";
+    let sql = cell_sql("[Measures].[Sales Count]", pairs).await;
+    assert!(
+        sql.contains("`gender` = 'F' AND ") && sql.contains("`marital_status` = 'M')"),
+        "{sql}"
+    );
+
+    // The all member covers every fact, so no condition on gender is left.
+    let all = "Aggregate({[Gender].[All Gender], [Gender].[F]})";
+    let sql = cell_sql("[Measures].[Customer Count]", all).await;
+    assert!(!sql.contains("`gender` ="), "{sql}");
+}
+
+#[tokio::test]
+async fn cells_without_facts_are_empty_for_counts_too() {
+    let sql = cell_sql("[Measures].[Sales Count]", "([Gender].[F])").await;
+    assert!(sql.contains("COUNT(`f`.`product_id`)"), "{sql}");
+    assert!(sql.ends_with(" HAVING COUNT(*) > 0"), "{sql}");
+}
+
+/// Expected values come from `AggregationOnDistinctCountMeasuresTest`.
+#[tokio::test]
+#[ignore = "requires a loaded FoodMart MySQL database in MONDRIAN_TEST_MYSQL_URL"]
+async fn distinct_counts_match_java_on_foodmart() {
+    let url = std::env::var("MONDRIAN_TEST_MYSQL_URL").expect("MONDRIAN_TEST_MYSQL_URL");
+    let catalog = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/FoodMart.xml");
+    let connection = Connection::connect(ConnectionConfig::new(url, catalog))
+        .await
+        .unwrap();
+    for (set, expected) in [
+        ("{([Gender].DefaultMember, [Store].DefaultMember)}", 5581),
+        ("{[Gender].[Gender].Members}", 5581),
+        ("{[Gender].[Gender].Members} * {[Store].[USA].[CA]}", 2716),
+        ("{[Gender].[M]} * {[Store].[USA].[CA]}", 1389),
+        ("{[Store].[USA].[CA], [Store].[USA].[WA]}", 4544),
+    ] {
+        let result = connection
+            .execute(&format!(
+                "WITH MEMBER [Gender].[X] AS 'Aggregate({set})', SOLVE_ORDER = 100 \
+                 SELECT {{[Gender].[X]}} ON COLUMNS, {{[Measures].[Customer Count]}} ON ROWS \
+                 FROM [Sales]"
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            result.cells[0].value,
+            ScalarValue::Integer(expected),
+            "{set}"
+        );
+    }
+    // Mexico and Canada have no sales in 1997.
+    let countries = connection
+        .execute(
+            "SELECT {[Measures].[Sales Count]} ON COLUMNS, \
+             NON EMPTY [Store].[Store Country].Members ON ROWS FROM [Sales]",
+        )
+        .await
+        .unwrap();
+    assert_eq!(countries.axes[1].positions.len(), 1);
+}
+
+/// Checks `Descendants(arguments)`; members are written without `[Time].`, separated by spaces.
+async fn assert_descendants(connection: &Connection, arguments: &str, expected: &str) {
+    let rows = row_names(connection, &format!("Descendants({arguments})")).await;
+    let rows = rows
+        .iter()
+        .map(|name| name.replace("[Time].", "").replace(['[', ']'], ""))
+        .collect::<Vec<_>>();
+    assert_eq!(rows.join(" "), expected, "Descendants({arguments})");
+}
+
+const YEAR_1997: &str = "1997 1997.Q1 1997.Q1.1 1997.Q1.2 1997.Q4 1997.Q4.10";
+const MONTHS_1997: &str = "1997.Q1.1 1997.Q1.2 1997.Q4.10";
+
+#[tokio::test]
+async fn descendants_support_every_flag_by_level() {
+    let connection = sales().await;
+    let quarters = "1997.Q1 1997.Q4";
+    for (flag, expected) in [
+        ("SELF", quarters.to_owned()),
+        ("bEfOrE", "1997".to_owned()),
+        ("AFTER", MONTHS_1997.to_owned()),
+        ("Self_and_Before", format!("1997 {quarters}")),
+        ("BEFORE_AND_AFTER", format!("1997 {MONTHS_1997}")),
+        // Parents come before their children, not level by level.
+        ("SELF_AND_AFTER", YEAR_1997["1997 ".len()..].to_owned()),
+        ("SELF_BEFORE_AFTER", YEAR_1997.to_owned()),
+        ("LEAVES", quarters.to_owned()),
+    ] {
+        let arguments = format!("[Time].[1997], [Time].[Quarter], {flag}");
+        assert_descendants(&connection, &arguments, &expected).await;
+    }
+    for (arguments, expected) in [
+        ("[Time].[1997], [Time].[Month]", MONTHS_1997),
+        ("[Time].[1997], [Time].[Month], AFTER", ""),
+        ("[Time].[1997], [Time].[Year], LEAVES", "1997"),
+        ("[Time].[1997], [Time].[Month], LEAVES", MONTHS_1997),
+        // The level lies above the member.
+        ("[Time].[1997].[Q1], [Time].[Year]", ""),
+        (
+            "[Time].[1997].[Q1], [Time].[Year], AFTER",
+            "1997.Q1 1997.Q1.1 1997.Q1.2",
+        ),
+        // Levels given by an expression.
+        ("[Time].[1997], [Time].[1998].[Q1].Level", quarters),
+        ("[Time].[1997], [Time].Levels(2)", MONTHS_1997),
+    ] {
+        assert_descendants(&connection, arguments, expected).await;
+    }
+}
+
+#[tokio::test]
+async fn descendants_without_a_level_return_the_whole_subtree() {
+    let connection = sales().await;
+    assert_descendants(&connection, "[Time].[1997]", YEAR_1997).await;
+    assert_descendants(&connection, "[Time].[1998].[Q1].[2]", "1998.Q1.2").await;
+    assert_eq!(
+        row_names(&connection, "Descendants([Store Type].[All Store Types])").await,
+        [
+            "[Store Type].[All Store Types]",
+            "[Store Type].[Small Grocery]",
+            "[Store Type].[Supermarket]"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn descendants_take_a_number_as_depth_below_the_member() {
+    let connection = sales().await;
+    // The expectations follow FunctionTest.testDescendantsM* and testDescendantsMNLeaves.
+    for (arguments, expected) in [
+        ("[Time].[1997], 0", "1997"),
+        ("[Time].[1997], 2", MONTHS_1997),
+        ("[Time].[1997].[Q1], 1", "1997.Q1.1 1997.Q1.2"),
+        ("[Time].[1997], 10000, SELF", ""),
+        (
+            "[Time].[1997], 1, BEFORE_AND_AFTER",
+            "1997 1997.Q1.1 1997.Q1.2 1997.Q4.10",
+        ),
+        ("[Time].[1997], 2, LEAVES", MONTHS_1997),
+        ("[Time].[1997], 10000, LEAVES", MONTHS_1997),
+        ("[Time].[1997].[Q1].[2], 0, LEAVES", "1997.Q1.2"),
+        ("[Time].[1997].[Q1].[2], 100, LEAVES", "1997.Q1.2"),
+        ("[Time].[1997].[Q1], -1, LEAVES", "1997.Q1.1 1997.Q1.2"),
+        ("[Time].[1997].[Q1], 0, LEAVES", "1997.Q1.1 1997.Q1.2"),
+    ] {
+        assert_descendants(&connection, arguments, expected).await;
+    }
+}
+
+#[tokio::test]
+async fn descendants_reject_unknown_flags_and_foreign_levels() {
+    let connection = sales().await;
+    for (arguments, message) in [
+        ("[Time].[1997], [Time].[Month], SIDEWAYS", "flag"),
+        ("[Time].[1997], [Store Type].[Store Type]", "not found"),
+    ] {
+        let query = format!("SELECT Descendants({arguments}) ON COLUMNS FROM [Sales]");
+        let error = connection.execute(&query).await.unwrap_err();
+        assert!(error.to_string().contains(message), "{arguments}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn order_sorts_siblings_and_keeps_parents_first() {
+    let connection = sales().await;
+    // Values: 1997 = 10, 1998 = 20; within 1997 Q1 = 2, Q4 = 1; 1998.Q1 = 0.
+    let value = "CASE [Time].CurrentMember.UniqueName \
+        WHEN \"[Time].[1997]\" THEN 10 WHEN \"[Time].[1998]\" THEN 20 \
+        WHEN \"[Time].[1997].[Q1]\" THEN 2 WHEN \"[Time].[1997].[Q4]\" THEN 1 ELSE 0 END";
+    let set = "{[Time].[1997].[Q1], [Time].[1998].[Q1], [Time].[1998], [Time].[1997].[Q4], \
+        [Time].[1997]}";
+    let (y7, y8) = ("[Time].[1997]", "[Time].[1998]");
+    let (q71, q74, q81) = (
+        "[Time].[1997].[Q1]",
+        "[Time].[1997].[Q4]",
+        "[Time].[1998].[Q1]",
+    );
+    for (flag, expected) in [
+        (", DESC", [y8, q81, y7, q71, q74]),
+        (", ASC", [y7, q74, q71, y8, q81]),
+        ("", [y7, q74, q71, y8, q81]),
+        (", BDESC", [y8, y7, q71, q74, q81]),
+    ] {
+        let rows = row_names(&connection, &format!("Order({set}, {value}{flag})")).await;
+        assert_eq!(rows, expected, "{flag}");
+    }
+    // The years are not in the set, but their values still order the quarters.
+    let quarters = format!("Order([Time].[Quarter].Members, {value}, DESC)");
+    assert_eq!(row_names(&connection, &quarters).await, [q81, q71, q74]);
+    // Equal values keep the hierarchical order in both directions.
+    let equal = "Order([Time].[Quarter].Members, 1, DESC)";
+    assert_eq!(row_names(&connection, equal).await, [q71, q74, q81]);
+}
+
+#[tokio::test]
+async fn parent_siblings_and_ancestor_reach_the_all_member() {
+    let connection = sales().await;
+    let all = "[Store Type].[All Store Types]";
+    for (expression, expected) in [
+        ("[Store Type].[Supermarket].Parent", all),
+        ("[Store Type].[All Store Types].FirstSibling", all),
+        ("[Store Type].[All Store Types].LastSibling", all),
+        ("[Store Type].[All Store Types].Parent", ""),
+        ("[Store Type].[All Store Types].PrevMember", ""),
+        ("Ancestor([Store Type].[Supermarket], 1)", all),
+        (
+            "Ancestor([Store Type].[Supermarket], 0)",
+            "[Store Type].[Supermarket]",
+        ),
+        ("Ancestor([Store Type].[Supermarket], 2)", ""),
+        (
+            "Ancestor([Store Type].[Supermarket], [Store Type].Levels(0))",
+            all,
+        ),
+        (
+            "Ancestor([Time].[1997].[Q1].[2], [Time].[Year])",
+            "[Time].[1997]",
+        ),
+        ("Ancestor([Time].[1997].[Q1].[2], 1)", "[Time].[1997].[Q1]"),
+        // Time has no all member.
+        ("[Time].[1997].Parent", ""),
+        ("Ancestor([Time].[1997], [Time].[Month])", ""),
+    ] {
+        assert_eq!(
+            row_names(&connection, &format!("{{{expression}}}")).await,
+            [expected],
+            "{expression}"
+        );
+    }
+}
+
+/// Formatted value of `[Measures].[F]`, which the `with` clause must define.
+async fn formatted(connection: &Connection, with: &str, row: &str) -> String {
+    let query =
+        format!("WITH {with} SELECT {{[Measures].[F]}} ON COLUMNS, {{{row}}} ON ROWS FROM [Sales]");
+    let result = connection
+        .execute(&query)
+        .await
+        .unwrap_or_else(|error| panic!("{with}: {error}"));
+    result.cells[0].formatted_value.clone()
+}
+
+#[tokio::test]
+async fn calculated_measures_inherit_formats() {
+    let connection = sales().await;
+    let year = "[Time].[1997]";
+    let money = "MEMBER [Measures].[M] AS '1234.5', FORMAT_STRING = '$#,##0.00' ";
+    for (with, expected) in [
+        // Without any format the cell uses Standard.
+        (
+            "MEMBER [Measures].[F] AS '1234567.8'".to_owned(),
+            "1,234,568",
+        ),
+        (
+            format!("{money} MEMBER [Measures].[F] AS '[Measures].[M]'"),
+            "$1,234.50",
+        ),
+        (
+            format!("{money} MEMBER measures.f AS 'measures.m * 2'"),
+            "$2,469.00",
+        ),
+        // BasicQueryTest.testFormatInheritanceUseSecondIfFirstHasNoFormat
+        (
+            "MEMBER [Measures].[A] AS '10' \
+             MEMBER [Measures].[B] AS '20', FORMAT_STRING = '$##.###.00' \
+             MEMBER [Measures].[F] AS '[Measures].[A] + [Measures].[B]'"
+                .to_owned(),
+            "$30.00",
+        ),
+        // The first measure in the formula decides, even in the condition.
+        (
+            format!(
+                "{money} MEMBER [Measures].[F] AS 'IIF([Measures].[M] > 1, 7, [Measures].[Unit Sales])'"
+            ),
+            "$7.00",
+        ),
+        // BasicQueryTest.testFormatStringAppliedToStringValue
+        (
+            "MEMBER [Measures].[F] AS '23', FORMAT_STRING = '|<|arrow=\"up\"'".to_owned(),
+            "|23|arrow=up",
+        ),
+        (
+            "MEMBER [Measures].[F] AS '1 / 0', FORMAT_STRING = '0.00'".to_owned(),
+            "Infinity",
+        ),
+        (
+            "MEMBER [Measures].[F] AS 'NULL', FORMAT_STRING = '0;;;none'".to_owned(),
+            "none",
+        ),
+    ] {
+        assert_eq!(
+            formatted(&connection, &with, year).await,
+            expected,
+            "{with}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_highest_solve_order_with_a_format_wins() {
+    let connection = sales().await;
+    let measure = "MEMBER [Measures].[F] AS '5', FORMAT_STRING = '0.0', SOLVE_ORDER = 1 ";
+    let period = |properties: &str| format!("{measure} MEMBER [Time].[P] AS '7'{properties}");
+    let row = "[Time].[P]";
+    let higher = period(", SOLVE_ORDER = 2, FORMAT_STRING = '0.00'");
+    assert_eq!(formatted(&connection, &higher, row).await, "7.00");
+    // Without a format of its own the period does not hide that of the measure.
+    let unformatted = period(", SOLVE_ORDER = 2");
+    assert_eq!(formatted(&connection, &unformatted, row).await, "7.0");
+    let lower = period(", SOLVE_ORDER = 0, FORMAT_STRING = '0.00'");
+    assert_eq!(formatted(&connection, &lower, row).await, "5.0");
+}
+
+/// Expected values come from `BasicQueryTest`, `TestCalculatedMembers` and `FunctionTest`.
+#[tokio::test]
+#[ignore = "requires a loaded FoodMart MySQL database in MONDRIAN_TEST_MYSQL_URL"]
+async fn formats_and_order_match_java_on_foodmart() {
+    let url = std::env::var("MONDRIAN_TEST_MYSQL_URL").expect("MONDRIAN_TEST_MYSQL_URL");
+    let catalog = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/FoodMart.xml");
+    let connection = Connection::connect(ConnectionConfig::new(url, catalog))
+        .await
+        .unwrap();
+    for (query, expected) in [
+        (
+            "WITH MEMBER measures.foo AS 'measures.bar' MEMBER measures.bar AS 'measures.profit' \
+             SELECT {measures.foo} ON 0 FROM sales",
+            vec!["$339,610.90"],
+        ),
+        (
+            "WITH MEMBER measures.foo AS 'measures.bar' MEMBER measures.bar AS \
+             'iif(measures.profit > 3000, measures.[unit sales], measures.[Customer Count])' \
+             SELECT {[Store].[All Stores].[USA].[WA].children} ON 0 FROM sales WHERE measures.foo",
+            vec![
+                "$190.00",
+                "$24,576.00",
+                "$25,011.00",
+                "$23,591.00",
+                "$35,257.00",
+                "$96.00",
+                "$11,491.00",
+            ],
+        ),
+        (
+            "WITH MEMBER measures.foo AS '13+31*measures.[Unit Sales]/iif(measures.profit>0,\
+             measures.profit,measures.[Customer Count])' \
+             SELECT {[Store].[All Stores].[USA].[CA].children} ON 0 FROM sales WHERE measures.foo",
+            vec!["13", "37", "37", "37", "38"],
+        ),
+        (
+            "WITH MEMBER [Customers].[Highly Profitable States] AS \
+             'SUM(FILTER([Customers].[USA].children,([Measures].[Profit] > 90000)))' \
+             MEMBER [Customers].[Plain States] AS 'SUM([Customers].[USA].children)', \
+             SOLVE_ORDER = 5, FORMAT_STRING='#,###' \
+             SELECT {[Measures].[Store Sales], [Measures].[Profit]} ON COLUMNS, \
+             UNION([Customers].[USA].children,{[Customers].[Highly Profitable States],\
+             [Customers].[Plain States]}) ON ROWS FROM [Sales]",
+            vec![
+                "159,167.84",
+                "$95,637.41",
+                "142,277.07",
+                "$85,504.57",
+                "263,793.22",
+                "$158,468.91",
+                "422,961.06",
+                "$254,106.33",
+                "565,238",
+                "339,611",
+            ],
+        ),
+    ] {
+        let result = connection
+            .execute(query)
+            .await
+            .unwrap_or_else(|error| panic!("{query}: {error}"));
+        let cells = result
+            .cells
+            .iter()
+            .map(|cell| cell.formatted_value.as_str());
+        assert_eq!(cells.collect::<Vec<_>>(), expected, "{query}");
+    }
+
+    let products = "{[Product].[All Products], [Product].[Food], [Product].[Drink], \
+        [Product].[Non-Consumable], [Product].[Food].[Eggs], [Product].[Drink].[Dairy]}";
+    let sorted = "All Products|Food|Food.Eggs|Non-Consumable|Drink|Drink.Dairy";
+    let single = row_names(
+        &connection,
+        &format!("Order({products}, [Measures].[Unit Sales], DESC)"),
+    )
+    .await;
+    let strip = |name: &String| name.replace("[Product].", "").replace(['[', ']'], "");
+    let single = single.iter().map(strip).collect::<Vec<_>>();
+    assert_eq!(single.join("|"), sorted);
+    let years = row_names(
+        &connection,
+        "Order({[Time].[Year].Members}, [Measures].[Unit Sales])",
+    );
+    assert_eq!(years.await, ["[Time].[1998]", "[Time].[1997]"]);
 }

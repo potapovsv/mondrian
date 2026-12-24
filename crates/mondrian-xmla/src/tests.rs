@@ -598,3 +598,28 @@ async fn content_full_is_schema_data() {
     assert!(response.contains("xsd:schema"));
     assert!(response.contains("<row>"));
 }
+
+#[test]
+fn infinite_cells_use_xml_schema_notation() {
+    let result = MddatasetResult {
+        result: QueryResult {
+            axes: vec![],
+            slicer: None,
+            cells: vec![Cell {
+                ordinal: 0,
+                value: ScalarValue::NonFinite(mondrian::NonFinite::Infinity),
+                formatted_value: "Infinity".into(),
+                properties: BTreeMap::new(),
+            }],
+        },
+        cube_name: Some("Sales".into()),
+        cell_properties: vec!["VALUE".into(), "FORMATTED_VALUE".into()],
+    };
+    let actual =
+        serialize_execute_response(&ExecuteResult::Mddataset(result), Content::Data).unwrap();
+    assert!(
+        actual.contains(r#"<Value xsi:type="xsd:double">INF</Value>"#),
+        "{actual}"
+    );
+    assert!(actual.contains("<FmtValue>Infinity</FmtValue>"), "{actual}");
+}

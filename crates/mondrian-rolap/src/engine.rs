@@ -1,7 +1,8 @@
 use crate::database::Database;
 use crate::format::format_value;
 use crate::hierarchy::{
-    calculated_member_level, level_members, level_members_sql, level_position, path_below_all,
+    DescendantsFlag, calculated_member_level, level_members, level_members_sql, level_position,
+    path_below_all,
 };
 use crate::model::{ALL_LEVEL, EvalMember, HierarchyData, MEASURES_LEVEL, escape};
 use crate::sql::{
@@ -10,12 +11,13 @@ use crate::sql::{
 use async_recursion::async_recursion;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use mondrian::{
-    Axis, AxisOrdinal, Cell, ConnectionConfig, Error, Position, QueryResult, Result, ScalarValue,
+    Axis, AxisOrdinal, Cell, ConnectionConfig, Error, NonFinite, Position, QueryResult, Result,
+    ScalarValue,
 };
 use mondrian_mdx::{
     BinaryOperator, Expr, Formula, Identifier, MemberProperty, Query, Segment, UnaryOperator,
 };
-use mondrian_schema::{CalculatedMember, Cube, Dimension, Hierarchy, Schema};
+use mondrian_schema::{CalculatedMember, Cube, Dimension, Hierarchy, Measure, Schema};
 use mondrian_security::{Access, AccessContext, SchemaAccess};
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -325,6 +327,141 @@ impl Element {
         } else {
             None
         }
+    }
+}
+
+/// Builds the SQL for one cell of a stored measure.
+struct CellQuery<'a> {
+    execution: &'a Execution<'a>,
+    fact_aliases: HashMap<String, String>,
+    from: String,
+    /// Table aliases of every hierarchy joined so far.
+    joined: HashMap<(String, String), HashMap<String, String>>,
+    predicates: Vec<String>,
+}
+
+impl<'a> CellQuery<'a> {
+    fn new(execution: &'a Execution<'a>) -> Self {
+        let fact = standalone_relation(&execution.connection.database, &execution.cube.fact, "f");
+        Self {
+            execution,
+            fact_aliases: fact.aliases,
+            from: fact.from,
+            joined: HashMap::new(),
+            predicates: Vec::new(),
+        }
+    }
+
+    fn restrict_to(&mut self, member: &EvalMember) -> Result<()> {
+        let hierarchy = (member.dimension.clone(), member.hierarchy.clone());
+        if self.joined.contains_key(&hierarchy) {
+            return Ok(());
+        }
+        let predicates = self.member_predicates(member)?;
+        self.predicates.extend(predicates);
+        Ok(())
+    }
+
+    /// Keeps the facts that belong to at least one tuple, each of them once.
+    fn restrict_to_union(&mut self, tuples: &[Vec<EvalMember>]) -> Result<()> {
+        let mut alternatives = Vec::new();
+        for tuple in tuples {
+            let mut predicates = Vec::new();
+            for member in tuple {
+                predicates.extend(self.member_predicates(member)?);
+            }
+            if predicates.is_empty() {
+                // A tuple of all members covers every fact.
+                return Ok(());
+            }
+            let alternative = format!("({})", predicates.join(" AND "));
+            if !alternatives.contains(&alternative) {
+                alternatives.push(alternative);
+            }
+        }
+        self.predicates
+            .push(format!("({})", alternatives.join(" OR ")));
+        Ok(())
+    }
+
+    /// Joins the hierarchy of `member` when it is needed and returns the member's conditions.
+    fn member_predicates(&mut self, member: &EvalMember) -> Result<Vec<String>> {
+        if member.dimension == "Measures" || member.is_all() {
+            return Ok(Vec::new());
+        }
+        let database = &self.execution.connection.database;
+        let cube = self.execution.cube;
+        if member.foreign_key.is_empty() {
+            return Err(Error::Schema(format!(
+                "dimension '{}' has no foreign key in cube '{}'",
+                member.dimension, cube.name
+            )));
+        }
+        let (dimension, foreign_key) = self
+            .execution
+            .connection
+            .schema
+            .resolve_dimension(cube, &member.dimension)
+            .ok_or_else(|| {
+                Error::Validation(format!("dimension '{}' not found", member.dimension))
+            })?;
+        let hierarchy = dimension
+            .hierarchies
+            .iter()
+            .find(|hierarchy| hierarchy.display_name(&dimension.name) == member.hierarchy)
+            .ok_or_else(|| {
+                Error::Validation(format!("hierarchy '{}' not found", member.hierarchy))
+            })?;
+        let key = (member.dimension.clone(), member.hierarchy.clone());
+        if !self.joined.contains_key(&key) {
+            let aliases = if let Some(relation) = &hierarchy.relation {
+                let prefix = format!("d{}", self.joined.len() + 1);
+                let relation_sql = standalone_relation(database, relation, &prefix);
+                let primary_table = hierarchy
+                    .primary_key_table
+                    .as_ref()
+                    .filter(|table| !table.is_empty())
+                    .and_then(|table| relation_sql.aliases.get(table))
+                    .or_else(|| relation_sql.aliases.values().next())
+                    .ok_or_else(|| {
+                        Error::Schema(format!(
+                            "no primary table for dimension '{}'",
+                            dimension.name
+                        ))
+                    })?;
+                let primary_key = hierarchy.primary_key.as_deref().unwrap_or(&foreign_key);
+                self.from.push_str(&format!(
+                    " JOIN {} ON {} = {}",
+                    relation_sql.from,
+                    qualified_column(database, "f", &foreign_key),
+                    qualified_column(database, primary_table, primary_key)
+                ));
+                relation_sql.aliases
+            } else {
+                self.fact_aliases.clone()
+            };
+            self.joined.insert(key.clone(), aliases);
+        }
+        member_predicates(database, member, hierarchy, &self.joined[&key])
+    }
+
+    fn sql(&self, measure: &Measure) -> Result<String> {
+        let database = &self.execution.connection.database;
+        let expression = measure_expression(database, measure, &self.fact_aliases)?;
+        let aggregate = aggregate(measure, &expression)?;
+        let mut sql = format!(
+            "SELECT CAST({aggregate} AS {}) FROM {}",
+            database.string_type(),
+            self.from
+        );
+        if !self.predicates.is_empty() {
+            // Without facts the cell is empty; a bare COUNT would return zero instead.
+            sql.push_str(&format!(
+                " WHERE {} HAVING COUNT(*) > 0",
+                self.predicates.join(" AND ")
+            ));
+        }
+        Ok(sql)
     }
 }
 
@@ -692,14 +829,13 @@ impl Execution<'_> {
                     .map(expression_flag)
                     .transpose()?
                     .unwrap_or_else(|| "ASC".into());
-                self.sort_by_value(
-                    set,
-                    &args[1],
-                    flag.starts_with('B'),
-                    matches!(flag.as_str(), "DESC" | "BDESC"),
-                    context,
-                )
-                .await
+                let descending = matches!(flag.as_str(), "DESC" | "BDESC");
+                if flag.starts_with('B') {
+                    self.sort_by_value(set, &args[1], descending, context).await
+                } else {
+                    self.sort_within_hierarchy(set, &args[1], descending, context)
+                        .await
+                }
             }
             Expr::Function { name, args }
                 if (name.eq_ignore_ascii_case("TopCount")
@@ -713,7 +849,7 @@ impl Execution<'_> {
                 }
                 let descending = name.eq_ignore_ascii_case("TopCount");
                 Ok(self
-                    .sort_by_value(set, &args[2], true, descending, context)
+                    .sort_by_value(set, &args[2], descending, context)
                     .await?
                     .into_iter()
                     .take(count)
@@ -726,35 +862,29 @@ impl Execution<'_> {
                     && args.len() == 3 =>
             {
                 let set = self.eval_set(&args[0], context).await?;
-                let target = decimal_value(&self.eval_scalar(&args[1], context, 0).await?)?
-                    .unwrap_or_default();
+                let target = self.eval_scalar(&args[1], context, 0).await?;
                 let descending =
                     name.eq_ignore_ascii_case("TopSum") || name.eq_ignore_ascii_case("TopPercent");
-                let sorted = self
-                    .sort_by_value(set, &args[2], true, descending, context)
-                    .await?;
+                let sorted = self.scored(set, &args[2], descending, context).await?;
+                let zero = ScalarValue::Number(Decimal::ZERO);
                 let target = if name.to_ascii_lowercase().contains("percent") {
-                    let mut total = Decimal::default();
-                    for tuple in &sorted {
-                        let mut scoped = context.to_vec();
-                        scoped = merge_context(&scoped, tuple);
-                        total += decimal_value(&self.eval_scalar(&args[2], &scoped, 0).await?)?
-                            .unwrap_or_default();
+                    let mut total = zero.clone();
+                    for (_, value) in &sorted {
+                        total = eval_binary(total, BinaryOperator::Add, value.clone())?;
                     }
-                    total * target / Decimal::from(100)
+                    let share = eval_binary(total, BinaryOperator::Multiply, target)?;
+                    let hundred = ScalarValue::Integer(100);
+                    eval_binary(share, BinaryOperator::Divide, hundred)?
                 } else {
                     target
                 };
-                let mut total = Decimal::default();
+                let mut total = zero;
                 let mut result = Vec::new();
-                for tuple in sorted {
-                    if total >= target {
+                for (tuple, value) in sorted {
+                    if compare_scalar(&total, &target).is_ge() {
                         break;
                     }
-                    let mut scoped = context.to_vec();
-                    scoped = merge_context(&scoped, &tuple);
-                    total += decimal_value(&self.eval_scalar(&args[2], &scoped, 0).await?)?
-                        .unwrap_or_default();
+                    total = eval_binary(total, BinaryOperator::Add, value)?;
                     result.push(tuple);
                 }
                 Ok(result)
@@ -836,10 +966,100 @@ impl Execution<'_> {
         &self,
         set: Vec<Vec<EvalMember>>,
         value_expression: &Expr,
-        _break_hierarchy: bool,
         descending: bool,
         context: &[EvalMember],
     ) -> Result<Vec<Vec<EvalMember>>> {
+        let scored = self
+            .scored(set, value_expression, descending, context)
+            .await?;
+        Ok(scored.into_iter().map(|(tuple, _)| tuple).collect())
+    }
+
+    /// Sorts siblings by value and leaves every member after its parent.
+    ///
+    /// Members whose ancestors differ are ordered by the values of those ancestors, even when
+    /// the ancestors are not in the set. Tuples are compared member by member.
+    async fn sort_within_hierarchy(
+        &self,
+        set: Vec<Vec<EvalMember>>,
+        value_expression: &Expr,
+        descending: bool,
+        context: &[EvalMember],
+    ) -> Result<Vec<Vec<EvalMember>>> {
+        let mut values = HashMap::new();
+        let mut keyed = Vec::with_capacity(set.len());
+        for tuple in set {
+            let mut scoped = context.to_vec();
+            let mut keys = Vec::with_capacity(tuple.len());
+            for (index, member) in tuple.iter().enumerate() {
+                let mut path = Vec::new();
+                for step in self.path_from_root(member).await? {
+                    let id = (tuple_key(&tuple[..index]), step.public.unique_name.clone());
+                    if !values.contains_key(&id) {
+                        let at_step = merge_context(&scoped, std::slice::from_ref(&step));
+                        let value = self.eval_scalar(value_expression, &at_step, 0).await?;
+                        values.insert(id.clone(), value);
+                    }
+                    path.push((id.1.clone(), values[&id].clone(), step.position));
+                }
+                keys.push(path);
+                scoped = merge_context(&scoped, std::slice::from_ref(member));
+            }
+            keyed.push((keys, tuple));
+        }
+        let direct = |ordering: std::cmp::Ordering, reverse: bool| {
+            if reverse {
+                ordering.reverse()
+            } else {
+                ordering
+            }
+        };
+        keyed.sort_by(|(left, tuple), (right, _)| {
+            for (left, right) in left.iter().zip(right) {
+                let differs = left
+                    .iter()
+                    .zip(right)
+                    .find(|(left, right)| left.0 != right.0);
+                let ordering = match differs {
+                    // Equal values keep the hierarchical order; Java reverses it for tuples.
+                    Some((left, right)) => direct(compare_scalar(&left.1, &right.1), descending)
+                        .then_with(|| direct(left.2.cmp(&right.2), descending && tuple.len() > 1)),
+                    None => left.len().cmp(&right.len()),
+                };
+                if ordering.is_ne() {
+                    return ordering;
+                }
+            }
+            std::cmp::Ordering::Equal
+        });
+        Ok(keyed.into_iter().map(|(_, tuple)| tuple).collect())
+    }
+
+    /// The member's ancestors below the all member, from the top, and then the member itself.
+    async fn path_from_root(&self, member: &EvalMember) -> Result<Vec<EvalMember>> {
+        if member.is_all() || member.is_null {
+            return Ok(Vec::new());
+        }
+        let mut path = Vec::new();
+        if member.level_index.is_some() {
+            let data = self.hierarchy_data_for_member(member).await?;
+            let ancestors = &member.position[..member.position.len().saturating_sub(1)];
+            for (level, index) in ancestors.iter().enumerate() {
+                path.extend(data.levels[level].get(*index).cloned());
+            }
+        }
+        path.push(member.clone());
+        Ok(path)
+    }
+
+    /// Sorts tuples by value and keeps the values.
+    async fn scored(
+        &self,
+        set: Vec<Vec<EvalMember>>,
+        value_expression: &Expr,
+        descending: bool,
+        context: &[EvalMember],
+    ) -> Result<Vec<(Vec<EvalMember>, ScalarValue)>> {
         let mut scored = Vec::new();
         for tuple in set {
             let mut scoped = context.to_vec();
@@ -855,7 +1075,7 @@ impl Execution<'_> {
                 ordering
             }
         });
-        Ok(scored.into_iter().map(|(tuple, _)| tuple).collect())
+        Ok(scored)
     }
 
     async fn periods_to_date(
@@ -979,121 +1199,99 @@ impl Execution<'_> {
         context: &[EvalMember],
     ) -> Result<Vec<Vec<EvalMember>>> {
         let member = self.contextual_member(&args[0], context).await?;
-        if args.len() == 1 {
-            let mut result = Vec::new();
-            let mut current = vec![member];
-            for _ in 0..64 {
-                let mut next = Vec::new();
-                for member in current {
-                    next.extend(
-                        self.children(&member)
-                            .await?
-                            .into_iter()
-                            .filter_map(|tuple| tuple.into_iter().next()),
-                    );
-                }
-                if next.is_empty() {
-                    return Ok(result);
-                }
-                result.extend(next.iter().cloned().map(|member| vec![member]));
-                current = next;
-            }
-            return Err(Error::Validation(
-                "Descendants recursion limit exceeded".into(),
-            ));
+        if member.is_null {
+            return Ok(Vec::new());
         }
-        let (dimension, _) = self
-            .connection
-            .schema
-            .resolve_dimension(self.cube, &member.dimension)
-            .ok_or_else(|| {
-                Error::Validation(format!("dimension '{}' not found", member.dimension))
-            })?;
-        let hierarchy = dimension
-            .hierarchies
-            .iter()
-            .find(|hierarchy| hierarchy.display_name(&dimension.name) == member.hierarchy)
-            .ok_or_else(|| {
-                Error::Validation(format!("hierarchy '{}' not found", member.hierarchy))
-            })?;
-        let target = match &args[1] {
-            Expr::Literal(ScalarValue::Number(value)) => value
-                .to_string()
-                .parse::<usize>()
-                .map_err(|_| Error::Validation("Descendants level must be an integer".into()))?,
-            Expr::Identifier(identifier) => {
-                let name = identifier
-                    .last()
-                    .ok_or_else(|| Error::Validation("empty Descendants level".into()))?;
-                hierarchy
-                    .levels
-                    .iter()
-                    .position(|level| level.name.eq_ignore_ascii_case(name))
-                    .ok_or_else(|| Error::Validation(format!("level '{name}' not found")))?
-            }
-            _ => return Err(Error::Unsupported("Descendants level expression".into())),
+        // Without a level the function returns the member and everything below it.
+        let default_flag = if args.len() == 1 {
+            "SELF_BEFORE_AFTER"
+        } else {
+            "SELF"
         };
         let flag = args
             .get(2)
             .map(expression_flag)
             .transpose()?
-            .unwrap_or_else(|| "SELF".into());
-        if ![
-            "SELF",
-            "SELF_AND_AFTER",
-            "SELF_AND_BEFORE",
-            "AFTER",
-            "BEFORE",
-        ]
-        .contains(&flag.as_str())
-        {
-            return Err(Error::Unsupported(format!("Descendants flag {flag}")));
-        }
-        if member.level_index == Some(target) {
-            return Ok(if flag == "SELF" || flag.contains("SELF") {
-                vec![vec![member]]
-            } else {
-                Vec::new()
-            });
-        }
-        let mut current = vec![member.clone()];
-        let mut current_level = current[0].level_index;
-        let mut result = if flag.contains("SELF") && flag != "SELF" {
-            vec![vec![member]]
-        } else {
-            Vec::new()
+            .unwrap_or_else(|| default_flag.into());
+        let flag = DescendantsFlag::parse(&flag)
+            .ok_or_else(|| Error::Validation(format!("unknown Descendants flag {flag}")))?;
+        let is_depth = args.get(1).is_some_and(is_numeric_literal);
+        // Depth below the member; a level above the member gives a negative one.
+        let target = match args.get(1) {
+            None => 0,
+            Some(depth) if is_depth => scalar_isize(depth)?,
+            Some(level) => {
+                let level = self.level_depth(level, &member, context).await?;
+                level as isize - self.member_depth(&member) as isize
+            }
         };
-        loop {
-            let mut next = Vec::new();
-            for member in current {
-                next.extend(
-                    self.children(&member)
-                        .await?
-                        .into_iter()
-                        .filter_map(|tuple| tuple.into_iter().next()),
-                );
+        let data = if member.dimension == "Measures" {
+            Arc::new(HierarchyData::new(Vec::new()))
+        } else {
+            self.hierarchy_data_for_member(&member).await?
+        };
+        let members = data.descendants(&member, |depth, is_leaf| {
+            let depth = depth as isize;
+            match flag {
+                DescendantsFlag::Range { before, at, after } => match depth.cmp(&target) {
+                    std::cmp::Ordering::Less => before,
+                    std::cmp::Ordering::Equal => at,
+                    std::cmp::Ordering::Greater => after,
+                },
+                // By level: the level itself, or childless members above it.
+                DescendantsFlag::Leaves if !is_depth => {
+                    depth == target || is_leaf && depth < target
+                }
+                // By depth, Java looks one step further than the given number, and any negative
+                // number means no limit.
+                DescendantsFlag::Leaves => {
+                    let in_range = if depth == 0 {
+                        target >= 0
+                    } else {
+                        target < 0 || depth <= target + 1
+                    };
+                    is_leaf && in_range
+                }
             }
-            current_level = Some(current_level.map(|level| level + 1).unwrap_or(0));
-            let at_target = current_level == Some(target);
-            let include = at_target
-                && matches!(
-                    flag.as_str(),
-                    "SELF" | "SELF_AND_AFTER" | "SELF_AND_BEFORE" | "AFTER"
-                )
-                || !at_target
-                    && matches!(
-                        flag.as_str(),
-                        "SELF_AND_AFTER" | "SELF_AND_BEFORE" | "BEFORE" | "AFTER"
-                    );
-            if include {
-                result.extend(next.iter().cloned().map(|member| vec![member]));
+        });
+        Ok(members.into_iter().map(|member| vec![member]).collect())
+    }
+
+    /// Depth of the member's level; the top level of a hierarchy has depth zero.
+    fn member_depth(&self, member: &EvalMember) -> usize {
+        self.level_names(&member.dimension, &member.hierarchy)
+            .iter()
+            .position(|level| level.eq_ignore_ascii_case(&member.public.level))
+            .unwrap_or(0)
+    }
+
+    /// Depth of the level that `expression` denotes in the hierarchy of `member`.
+    async fn level_depth(
+        &self,
+        expression: &Expr,
+        member: &EvalMember,
+        context: &[EvalMember],
+    ) -> Result<usize> {
+        let name = match expression {
+            Expr::Identifier(identifier) => identifier.last().map(str::to_owned),
+            // The parser reads a level called Name, as in [Customers].[Name], as a property.
+            Expr::Property { expression, name }
+                if matches!(expression.as_ref(), Expr::Identifier(_))
+                    && !name.eq_ignore_ascii_case("Level") =>
+            {
+                Some(name.clone())
             }
-            if at_target || next.is_empty() {
-                break;
-            }
-            current = next;
-        }
-        Ok(result)
+            _ => match self.metadata_element(expression, context).await? {
+                Some(Element::Level { level, .. }) => Some(level),
+                _ => None,
+            },
+        };
+        let name =
+            name.ok_or_else(|| Error::Unsupported(format!("level expression {expression}")))?;
+        self.level_names(&member.dimension, &member.hierarchy)
+            .iter()
+            .position(|level| level.eq_ignore_ascii_case(&name))
+            .ok_or_else(|| Error::Validation(format!("level '{name}' not found")))
     }
 
     #[async_recursion]
@@ -1396,7 +1594,7 @@ impl Execution<'_> {
                 if name.eq_ignore_ascii_case("Ancestor") && args.len() == 2 =>
             {
                 let member = self.contextual_member(&args[0], context).await?;
-                self.ancestor(&member, &args[1]).await
+                self.ancestor(&member, &args[1], context).await
             }
             Expr::Function { name, args }
                 if name.eq_ignore_ascii_case("Cousin") && args.len() == 2 =>
@@ -1521,63 +1719,38 @@ impl Execution<'_> {
     }
 
     #[async_recursion]
-    async fn ancestor(&self, member: &EvalMember, target: &Expr) -> Result<EvalMember> {
-        let target_level = match target {
-            Expr::Literal(ScalarValue::Number(distance)) => {
-                let distance = distance.to_string().parse::<usize>().map_err(|_| {
-                    Error::Validation("Ancestor distance must be an integer".into())
-                })?;
-                let Some(level) = member.level_index else {
-                    return Ok(member.null_like());
-                };
-                if distance > level {
-                    return Ok(member.null_like());
-                }
-                level - distance
-            }
-            Expr::Identifier(identifier) => {
-                let name = identifier
-                    .last()
-                    .ok_or_else(|| Error::Validation("empty Ancestor level".into()))?;
-                let (dimension, _) = self
-                    .connection
-                    .schema
-                    .resolve_dimension(self.cube, &member.dimension)
-                    .ok_or_else(|| {
-                        Error::Validation(format!("dimension '{}' not found", member.dimension))
-                    })?;
-                let hierarchy = dimension
-                    .hierarchies
-                    .iter()
-                    .find(|hierarchy| hierarchy.display_name(&dimension.name) == member.hierarchy)
-                    .ok_or_else(|| {
-                        Error::Validation(format!("hierarchy '{}' not found", member.hierarchy))
-                    })?;
-                hierarchy
-                    .levels
-                    .iter()
-                    .position(|level| level.name.eq_ignore_ascii_case(name))
-                    .ok_or_else(|| Error::Validation(format!("level '{name}' not found")))?
-            }
-            Expr::Method { name, args, .. }
-                if name.eq_ignore_ascii_case("Levels") && args.len() == 1 =>
-            {
-                scalar_usize(&args[0])?
-            }
-            _ => return Err(Error::Unsupported("Ancestor target".into())),
+    async fn ancestor(
+        &self,
+        member: &EvalMember,
+        target: &Expr,
+        context: &[EvalMember],
+    ) -> Result<EvalMember> {
+        let depth = self.member_depth(member);
+        let target = if is_numeric_literal(target) {
+            depth.checked_sub(scalar_usize(target)?)
+        } else {
+            Some(self.level_depth(target, member, context).await?)
+        };
+        let Some(distance) = target.and_then(|target| depth.checked_sub(target)) else {
+            return Ok(member.null_like());
         };
         let mut current = member.clone();
-        while current
-            .level_index
-            .is_some_and(|level| level > target_level)
-        {
+        for _ in 0..distance {
             current = self.navigate_member(&current, "Parent", 0).await?;
         }
-        if current.level_index == Some(target_level) {
-            Ok(current)
-        } else {
-            Ok(member.null_like())
-        }
+        Ok(current)
+    }
+
+    /// The all member of the hierarchy that `member` belongs to, if it has one.
+    fn all_member(&self, member: &EvalMember) -> Option<EvalMember> {
+        let (dimension, foreign_key) = self
+            .connection
+            .schema
+            .resolve_dimension(self.cube, &member.dimension)?;
+        let hierarchy = dimension.hierarchies.iter().find(|hierarchy| {
+            hierarchy.has_all && hierarchy.display_name(&dimension.name) == member.hierarchy
+        })?;
+        Some(EvalMember::all(dimension, hierarchy, foreign_key))
     }
 
     #[async_recursion]
@@ -1690,7 +1863,9 @@ impl Execution<'_> {
                 return Ok(member.null_like());
             };
             if level_index == 0 {
-                return Ok(member.null_like());
+                return Ok(self
+                    .all_member(member)
+                    .unwrap_or_else(|| member.null_like()));
             }
             let parent_index = level_index - 1;
             let data = self.hierarchy_data_for_member(member).await?;
@@ -1707,26 +1882,35 @@ impl Execution<'_> {
                 .unwrap_or_else(|| member.null_like()));
         }
         let Some(level_index) = member.level_index else {
-            return Ok(member.null_like());
+            // The all member is its own first and last sibling.
+            let is_sibling = ["FirstSibling", "LastSibling"]
+                .iter()
+                .any(|sibling| name.eq_ignore_ascii_case(sibling));
+            return Ok(if member.is_all() && is_sibling {
+                member.clone()
+            } else {
+                member.null_like()
+            });
         };
         let data = self.hierarchy_data_for_member(member).await?;
-        let siblings = data.levels[level_index]
+        let level = &data.levels[level_index];
+        let mut siblings = level
             .iter()
-            .filter(|candidate| candidate.parent_keys == member.parent_keys)
-            .collect::<Vec<_>>();
+            .filter(|candidate| candidate.parent_keys == member.parent_keys);
         if name.eq_ignore_ascii_case("FirstSibling") {
             return Ok(siblings
-                .first()
-                .map(|member| (*member).clone())
+                .next()
+                .cloned()
                 .unwrap_or_else(|| member.null_like()));
         }
         if name.eq_ignore_ascii_case("LastSibling") {
             return Ok(siblings
-                .last()
-                .map(|member| (*member).clone())
+                .next_back()
+                .cloned()
                 .unwrap_or_else(|| member.null_like()));
         }
-        let position = siblings
+        // The previous and next members may have another parent: March precedes April.
+        let position = level
             .iter()
             .position(|candidate| candidate.public.unique_name == member.public.unique_name);
         let offset = if name.eq_ignore_ascii_case("PrevMember") {
@@ -1740,11 +1924,9 @@ impl Execution<'_> {
             let target = position as isize + offset;
             usize::try_from(target)
                 .ok()
-                .and_then(|target| siblings.get(target))
+                .and_then(|target| level.get(target))
         });
-        Ok(target
-            .map(|member| (*member).clone())
-            .unwrap_or_else(|| member.null_like()))
+        Ok(target.cloned().unwrap_or_else(|| member.null_like()))
     }
 
     #[async_recursion]
@@ -1894,7 +2076,18 @@ impl Execution<'_> {
             .segments
             .split_first()
             .ok_or_else(|| Error::Validation("empty calculated member name".into()))?;
-        let dimension = first.name.clone();
+        // Names are case-insensitive, but the context is keyed by the declared spelling.
+        let dimension = if first.name.eq_ignore_ascii_case("Measures") {
+            "Measures".to_owned()
+        } else {
+            self.connection
+                .schema
+                .resolve_dimension(self.cube, &first.name)
+                .map_or_else(
+                    || first.name.clone(),
+                    |(dimension, _)| dimension.name.clone(),
+                )
+        };
         let parents = &rest[..rest.len().saturating_sub(1)];
         let level = self.calculated_level(&dimension, parents)?;
         let name = name.last().unwrap_or(&dimension);
@@ -1904,7 +2097,9 @@ impl Execution<'_> {
             formula: expression.to_string(),
             format_string: properties
                 .iter()
-                .find(|property| property.name.matches("FORMAT_STRING"))
+                .find(|property| {
+                    property.name.matches("FORMAT_STRING") || property.name.matches("FORMAT")
+                })
                 .map(|property| property.value.to_string()),
             caption: None,
             visible: true,
@@ -2081,6 +2276,148 @@ impl Execution<'_> {
             .map_or(usize::MAX, |index| index + 1)
     }
 
+    /// Format string of a cell with calculated members.
+    ///
+    /// It comes from the member with the highest solve order that has a format; stored measures
+    /// rank below every calculated member.
+    fn cell_format(&self, tuple: &[EvalMember]) -> Result<Option<String>> {
+        let default_measure = tuple
+            .iter()
+            .all(|member| member.dimension != "Measures")
+            .then(|| self.resolve_measure(&Identifier::new("Measures")))
+            .transpose()?
+            .flatten();
+        let mut best = None;
+        for member in tuple.iter().chain(&default_measure) {
+            let Some(format) = self.member_format(member, &mut Vec::new())? else {
+                continue;
+            };
+            let solve_order = member
+                .calculation
+                .as_ref()
+                .map_or(-1, |(calculated, _)| calculated.solve_order);
+            let rank = (
+                solve_order,
+                std::cmp::Reverse(self.dimension_ordinal(member)),
+            );
+            if best.as_ref().is_none_or(|(current, _)| rank > *current) {
+                best = Some((rank, format));
+            }
+        }
+        Ok(best.map(|(_, format)| format))
+    }
+
+    /// Format of a member. A calculated measure without its own format takes that of the first
+    /// member in its formula that has one; other calculated members never infer a format.
+    fn member_format(
+        &self,
+        member: &EvalMember,
+        visited: &mut Vec<String>,
+    ) -> Result<Option<String>> {
+        if let Some(measure) = &member.measure {
+            let format = measure.format_string.clone();
+            return Ok(Some(format.unwrap_or_else(|| "Standard".into())));
+        }
+        let Some((calculated, expression)) = &member.calculation else {
+            return Ok(None);
+        };
+        if calculated.format_string.is_some() || member.dimension != "Measures" {
+            return Ok(calculated.format_string.clone());
+        }
+        let name = calculated.name.to_lowercase();
+        if visited.contains(&name) {
+            return Ok(None);
+        }
+        visited.push(name);
+        self.expression_format(expression, visited)
+    }
+
+    fn expression_format(
+        &self,
+        expression: &Expr,
+        visited: &mut Vec<String>,
+    ) -> Result<Option<String>> {
+        let parts: Vec<&Expr> = match expression {
+            Expr::Identifier(identifier) => {
+                return match self.resolve_measure(identifier)? {
+                    Some(measure) => self.member_format(&measure, visited),
+                    None => Ok(None),
+                };
+            }
+            Expr::Literal(_) => Vec::new(),
+            Expr::Set(parts) | Expr::Tuple(parts) => parts.iter().collect(),
+            Expr::Function { args, .. } => args.iter().collect(),
+            Expr::Method {
+                expression, args, ..
+            } => std::iter::once(expression.as_ref()).chain(args).collect(),
+            Expr::Property { expression, .. } | Expr::Unary { expression, .. } => {
+                vec![expression.as_ref()]
+            }
+            Expr::Binary { left, right, .. } => vec![left.as_ref(), right.as_ref()],
+            Expr::Case {
+                operand,
+                branches,
+                else_expression,
+            } => {
+                let branches = branches.iter().flat_map(|(when, then)| [when, then]);
+                let operand = operand.iter().map(Box::as_ref);
+                let otherwise = else_expression.iter().map(Box::as_ref);
+                operand.chain(branches).chain(otherwise).collect()
+            }
+        };
+        for part in parts {
+            if let Some(format) = self.expression_format(part, visited)? {
+                return Ok(Some(format));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolves an identifier that denotes a stored or calculated measure.
+    fn resolve_measure(&self, identifier: &Identifier) -> Result<Option<EvalMember>> {
+        let name = match identifier.segments.as_slice() {
+            [measures] if measures.name.eq_ignore_ascii_case("Measures") => {
+                let default = self.cube.default_measure.as_deref();
+                let measure = default
+                    .and_then(|name| self.cube.measure(name))
+                    .or_else(|| self.cube.measures.first());
+                return Ok(measure.map(|measure| EvalMember::measure(self.cube, measure)));
+            }
+            [name] => &name.name,
+            [measures, name] if measures.name.eq_ignore_ascii_case("Measures") => &name.name,
+            _ => return Ok(None),
+        };
+        if let Some(measure) = self.cube.measure(name) {
+            return Ok(Some(EvalMember::measure(self.cube, measure)));
+        }
+        for formula in &self.query.formulas {
+            if let Formula::Member {
+                name: formula_name,
+                expression,
+                properties,
+            } = formula
+            {
+                let is_measure = formula_name.segments[0]
+                    .name
+                    .eq_ignore_ascii_case("Measures");
+                if is_measure && formula_name.matches(name) {
+                    return self
+                        .formula_member(formula_name, expression.clone(), properties)
+                        .map(Some);
+                }
+            }
+        }
+        self.cube
+            .calculated_members
+            .iter()
+            .find(|member| {
+                member.dimension.eq_ignore_ascii_case("Measures")
+                    && member.name.eq_ignore_ascii_case(name)
+            })
+            .map(|member| self.schema_calculated_member(member))
+            .transpose()
+    }
+
     /// Picks the calculated member to expand first: the highest solve order, and on a tie the
     /// one whose hierarchy comes first in the cube (Java `RolapEvaluator.expandsBefore`).
     fn first_calculation(&self, tuple: &[EvalMember]) -> Option<usize> {
@@ -2096,6 +2433,8 @@ impl Execution<'_> {
             .map(|(_, _, index)| index)
     }
 
+    // Boxed, like the other steps of evaluation: nested formulas must not exhaust the stack.
+    #[async_recursion]
     async fn load_cell(&self, ordinal: usize, tuple: &[EvalMember], depth: usize) -> Result<Cell> {
         if tuple.iter().any(|member| member.is_null) {
             return Ok(make_cell(ordinal, ScalarValue::Null, None));
@@ -2104,17 +2443,19 @@ impl Execution<'_> {
         if let Some(index) = self.first_calculation(&filters) {
             // The formula sees the default member in place of the member being expanded.
             let member = filters.remove(index);
-            if let Some((calculated, expression)) = member.calculation {
+            if let Some((_, expression)) = member.calculation {
                 let value = self.eval_scalar(&expression, &filters, depth + 1).await?;
-                return Ok(make_cell(
-                    ordinal,
-                    value,
-                    calculated.format_string.as_deref(),
-                ));
+                // Only the cell itself is shown, so nested values need no format.
+                let format = (depth == 0).then(|| self.cell_format(tuple)).transpose()?;
+                return Ok(make_cell(ordinal, value, format.flatten().as_deref()));
             }
         }
         let present: HashSet<String> = filters
             .iter()
+            .chain(filters.iter().flat_map(|member| {
+                let tuples = member.union.iter().flat_map(|tuples| tuples.iter());
+                tuples.flatten()
+            }))
             .map(|member| member.dimension.to_lowercase())
             .collect();
         for dimension in &self.cube.dimensions {
@@ -2154,84 +2495,14 @@ impl Execution<'_> {
                 "selected Measures member has no stored measure or calculation".into(),
             )
         })?;
-        let fact = standalone_relation(&self.connection.database, &self.cube.fact, "f");
-        let mut from = fact.from.clone();
-        let mut predicates = Vec::new();
-        let mut seen_dimensions = HashSet::new();
-        for member in filters
-            .iter()
-            .filter(|member| member.dimension != "Measures")
-        {
-            if member.is_all()
-                || !seen_dimensions.insert((member.dimension.clone(), member.hierarchy.clone()))
-            {
-                continue;
+        let mut query = CellQuery::new(self);
+        for member in &filters {
+            match &member.union {
+                Some(tuples) => query.restrict_to_union(tuples)?,
+                None => query.restrict_to(member)?,
             }
-            if member.foreign_key.is_empty() {
-                return Err(Error::Schema(format!(
-                    "dimension '{}' has no foreign key in cube '{}'",
-                    member.dimension, self.cube.name
-                )));
-            }
-            let (dimension, foreign_key) = self
-                .connection
-                .schema
-                .resolve_dimension(self.cube, &member.dimension)
-                .ok_or_else(|| {
-                    Error::Validation(format!("dimension '{}' not found", member.dimension))
-                })?;
-            let hierarchy = dimension
-                .hierarchies
-                .iter()
-                .find(|hierarchy| hierarchy.display_name(&dimension.name) == member.hierarchy)
-                .ok_or_else(|| {
-                    Error::Validation(format!("hierarchy '{}' not found", member.hierarchy))
-                })?;
-            let aliases = if let Some(relation) = &hierarchy.relation {
-                let relation_sql = standalone_relation(
-                    &self.connection.database,
-                    relation,
-                    &format!("d{}", seen_dimensions.len()),
-                );
-                let primary_table = hierarchy
-                    .primary_key_table
-                    .as_ref()
-                    .filter(|table| !table.is_empty())
-                    .and_then(|table| relation_sql.aliases.get(table))
-                    .or_else(|| relation_sql.aliases.values().next())
-                    .ok_or_else(|| {
-                        Error::Schema(format!(
-                            "no primary table for dimension '{}'",
-                            dimension.name
-                        ))
-                    })?;
-                let primary_key = hierarchy.primary_key.as_deref().unwrap_or(&foreign_key);
-                from.push_str(&format!(
-                    " JOIN {} ON {} = {}",
-                    relation_sql.from,
-                    qualified_column(&self.connection.database, "f", &foreign_key),
-                    qualified_column(&self.connection.database, primary_table, primary_key)
-                ));
-                relation_sql.aliases
-            } else {
-                fact.aliases.clone()
-            };
-            predicates.extend(member_predicates(
-                &self.connection.database,
-                member,
-                hierarchy,
-                &aliases,
-            )?);
         }
-        let expression = measure_expression(&self.connection.database, &measure, &fact.aliases)?;
-        let aggregate = aggregate(&measure, &expression)?;
-        let mut sql = format!(
-            "SELECT CAST({aggregate} AS {}) FROM {from}",
-            self.connection.database.string_type()
-        );
-        if !predicates.is_empty() {
-            sql.push_str(&format!(" WHERE {}", predicates.join(" AND ")));
-        }
+        let sql = query.sql(&measure)?;
         if let Some(cached) = self.connection.cell_cache.read().await.get(&sql).cloned() {
             return Ok(Cell { ordinal, ..cached });
         }
@@ -2265,6 +2536,7 @@ impl Execution<'_> {
     }
 
     /// Resolves an expression that denotes a dimension, hierarchy or level rather than a member.
+    #[async_recursion]
     async fn metadata_element(
         &self,
         expression: &Expr,
@@ -2328,11 +2600,7 @@ impl Execution<'_> {
                 hierarchy: member.hierarchy,
             }
         } else {
-            let depth = self
-                .level_names(&member.dimension, &member.hierarchy)
-                .iter()
-                .position(|level| level.eq_ignore_ascii_case(&member.public.level))
-                .unwrap_or(0);
+            let depth = self.member_depth(&member);
             Element::Level {
                 dimension: member.dimension,
                 hierarchy: member.hierarchy,
@@ -2418,6 +2686,89 @@ impl Execution<'_> {
             .unwrap_or_default()
     }
 
+    /// Values of an expression, or of the current cell, for every tuple; nulls are left out.
+    #[async_recursion]
+    async fn set_values(
+        &self,
+        set: Vec<Vec<EvalMember>>,
+        expression: Option<&Expr>,
+        context: &[EvalMember],
+        depth: usize,
+    ) -> Result<Vec<ScalarValue>> {
+        let mut values = Vec::new();
+        for member_tuple in set {
+            let scoped = merge_context(context, &member_tuple);
+            let value = match expression {
+                Some(expression) => self.eval_scalar(expression, &scoped, depth + 1).await?,
+                None => self.load_cell(0, &scoped, depth + 1).await?.value,
+            };
+            if !value.is_null() {
+                values.push(numeric_value(value)?);
+            }
+        }
+        Ok(values)
+    }
+
+    /// Evaluates `Aggregate(set[, expression])`.
+    ///
+    /// Like Java `AggregateFunDef`, it computes the measure over the facts of all tuples at once.
+    /// That is the only way to roll up a distinct count, and overlapping members count once.
+    #[async_recursion]
+    async fn aggregate(
+        &self,
+        set: &Expr,
+        expression: Option<&Expr>,
+        context: &[EvalMember],
+        depth: usize,
+    ) -> Result<ScalarValue> {
+        let mut set = self.eval_set(set, context).await?;
+        set.retain(|tuple| tuple.iter().all(|member| !member.is_null));
+        if set.is_empty() {
+            return Ok(ScalarValue::Null);
+        }
+        let mut scoped = context.to_vec();
+        if let Some(expression) = expression {
+            let measure = match expression {
+                Expr::Identifier(_) => Some(self.contextual_member(expression, context).await?),
+                _ => None,
+            };
+            match measure.filter(|member| member.measure.is_some()) {
+                Some(measure) => scoped = merge_context(&scoped, &[measure]),
+                // Java sums any expression other than a stored measure.
+                None => {
+                    let values = self
+                        .set_values(set, Some(expression), context, depth)
+                        .await?;
+                    return aggregate_values("SUM", &values);
+                }
+            }
+        }
+        if scoped
+            .iter()
+            .any(|member| member.dimension == "Measures" && member.measure.is_none())
+        {
+            return Err(Error::Unsupported(
+                "Aggregate over a calculated measure: it has no aggregator".into(),
+            ));
+        }
+        if set
+            .iter()
+            .flatten()
+            .any(|member| member.calculation.is_some() || member.dimension == "Measures")
+        {
+            return Err(Error::Unsupported(
+                "Aggregate over a set with calculated members or measures".into(),
+            ));
+        }
+        scoped.retain(|current| {
+            !set.iter()
+                .flatten()
+                .any(|member| member.dimension == current.dimension)
+        });
+        scoped.push(EvalMember::union(set));
+        Ok(self.load_cell(0, &scoped, depth + 1).await?.value)
+    }
+
     #[async_recursion]
     async fn eval_scalar(
         &self,
@@ -2487,10 +2838,7 @@ impl Execution<'_> {
                 let value = self.eval_scalar(expression, tuple, depth + 1).await?;
                 match operator {
                     UnaryOperator::Plus => Ok(value),
-                    UnaryOperator::Minus => Ok(match decimal_value(&value)? {
-                        Some(value) => ScalarValue::Number(-value),
-                        None => ScalarValue::Null,
-                    }),
+                    UnaryOperator::Minus => negate(value),
                     UnaryOperator::Not => Ok(match boolean_value(&value)? {
                         Some(value) => ScalarValue::Boolean(!value),
                         None => ScalarValue::Null,
@@ -2573,8 +2921,12 @@ impl Execution<'_> {
                 Ok(ScalarValue::Number(correlation))
             }
             Expr::Function { name, args }
+                if name.eq_ignore_ascii_case("AGGREGATE") && (1..=2).contains(&args.len()) =>
+            {
+                self.aggregate(&args[0], args.get(1), tuple, depth).await
+            }
+            Expr::Function { name, args }
                 if [
-                    "AGGREGATE",
                     "SUM",
                     "AVG",
                     "COUNT",
@@ -2602,102 +2954,11 @@ impl Execution<'_> {
                     return Ok(ScalarValue::Integer(set.len() as i64));
                 }
                 let value_expression = args.get(1).filter(|_| !is_count);
-                let mut values = Vec::new();
-                for member_tuple in set {
-                    let scoped = merge_context(tuple, &member_tuple);
-                    let value = match value_expression {
-                        Some(expression) => {
-                            self.eval_scalar(expression, &scoped, depth + 1).await?
-                        }
-                        None => self.load_cell(0, &scoped, depth + 1).await?.value,
-                    };
-                    if let Some(value) = decimal_value(&value)? {
-                        values.push(value);
-                    }
-                }
+                let values = self.set_values(set, value_expression, tuple, depth).await?;
                 if is_count {
                     return Ok(ScalarValue::Integer(values.len() as i64));
                 }
-                if values.is_empty() {
-                    return Ok(ScalarValue::Null);
-                }
-                let count = Decimal::from(values.len());
-                let sum = values
-                    .iter()
-                    .try_fold(Decimal::default(), |sum, value| sum.checked_add(*value))
-                    .ok_or_else(|| Error::Validation("aggregate numeric overflow".into()))?;
-                let operation = if name.eq_ignore_ascii_case("Aggregate") {
-                    tuple
-                        .iter()
-                        .find(|member| member.dimension == "Measures" && member.measure.is_some())
-                        .and_then(|member| member.measure.as_ref())
-                        .map(|measure| measure.aggregator.as_str())
-                        .unwrap_or("sum")
-                } else {
-                    name.as_str()
-                };
-                if operation.eq_ignore_ascii_case("count")
-                    || operation.eq_ignore_ascii_case("distinct-count")
-                {
-                    return Ok(ScalarValue::Integer(values.len() as i64));
-                }
-                if operation.eq_ignore_ascii_case("min") {
-                    return Ok(ScalarValue::Number(values.into_iter().min().unwrap()));
-                }
-                if operation.eq_ignore_ascii_case("max") {
-                    return Ok(ScalarValue::Number(values.into_iter().max().unwrap()));
-                }
-                if operation.eq_ignore_ascii_case("avg") {
-                    return Ok(ScalarValue::Number(sum / count));
-                }
-                if operation.eq_ignore_ascii_case("median") {
-                    values.sort();
-                    let middle = values.len() / 2;
-                    let value = if values.len() % 2 == 0 {
-                        (values[middle - 1] + values[middle]) / Decimal::from(2)
-                    } else {
-                        values[middle]
-                    };
-                    return Ok(ScalarValue::Number(value));
-                }
-                if ["variance", "variancep", "stddev", "stddevp"]
-                    .iter()
-                    .any(|name| operation.eq_ignore_ascii_case(name))
-                {
-                    let population = operation.eq_ignore_ascii_case("variancep")
-                        || operation.eq_ignore_ascii_case("stddevp");
-                    if values.len() < 2 && !population {
-                        return Ok(ScalarValue::Null);
-                    }
-                    let mean = sum / count;
-                    let squared = values
-                        .iter()
-                        .try_fold(Decimal::default(), |total, value| {
-                            let difference = *value - mean;
-                            total.checked_add(difference * difference)
-                        })
-                        .ok_or_else(|| Error::Validation("variance numeric overflow".into()))?;
-                    let divisor = if population {
-                        values.len()
-                    } else {
-                        values.len() - 1
-                    };
-                    let variance = squared / Decimal::from(divisor);
-                    if operation.eq_ignore_ascii_case("stddev")
-                        || operation.eq_ignore_ascii_case("stddevp")
-                    {
-                        let variance = variance.to_string().parse::<f64>().map_err(|_| {
-                            Error::Validation("standard deviation conversion failed".into())
-                        })?;
-                        let deviation =
-                            Decimal::from_f64_retain(variance.sqrt()).ok_or_else(|| {
-                                Error::Validation("standard deviation is not finite".into())
-                            })?;
-                        return Ok(ScalarValue::Number(deviation));
-                    }
-                    return Ok(ScalarValue::Number(variance));
-                }
-                Ok(ScalarValue::Number(sum))
+                aggregate_values(name, &values)
             }
             Expr::Function { name, args }
                 if name.eq_ignore_ascii_case("IIF") && args.len() == 3 =>
@@ -2771,6 +3032,9 @@ fn decimal_value(value: &ScalarValue) -> Result<Option<Decimal>> {
         ScalarValue::Boolean(value) => Ok(Some(Decimal::from(u8::from(*value)))),
         ScalarValue::Integer(value) => Ok(Some(Decimal::from(*value))),
         ScalarValue::Number(value) => Ok(Some(*value)),
+        ScalarValue::NonFinite(value) => {
+            Err(Error::Validation(format!("{value} is not a finite number")))
+        }
         ScalarValue::String(value) => Decimal::from_str(value)
             .map(Some)
             .map_err(|_| Error::Validation(format!("'{value}' is not numeric"))),
@@ -2783,6 +3047,7 @@ fn boolean_value(value: &ScalarValue) -> Result<Option<bool>> {
         ScalarValue::Boolean(value) => Ok(Some(*value)),
         ScalarValue::Integer(value) => Ok(Some(*value != 0)),
         ScalarValue::Number(value) => Ok(Some(!value.is_zero())),
+        ScalarValue::NonFinite(_) => Ok(Some(true)),
         ScalarValue::String(value) if value.eq_ignore_ascii_case("true") => Ok(Some(true)),
         ScalarValue::String(value) if value.eq_ignore_ascii_case("false") => Ok(Some(false)),
         ScalarValue::String(value) => Err(Error::Validation(format!("'{value}' is not boolean"))),
@@ -2841,47 +3106,178 @@ fn eval_binary(
             | BinaryOperator::Greater
             | BinaryOperator::GreaterEqual
     ) {
-        let (Some(left), Some(right)) = (decimal_value(&left)?, decimal_value(&right)?) else {
+        let (left, right) = (numeric_value(left)?, numeric_value(right)?);
+        if left.is_null() || right.is_null() {
             return Ok(ScalarValue::Null);
+        }
+        let ordering = if is_nan(&left) || is_nan(&right) {
+            None
+        } else {
+            Some(compare_scalar(&left, &right))
         };
-        return Ok(ScalarValue::Boolean(match operator {
-            BinaryOperator::Less => left < right,
-            BinaryOperator::LessEqual => left <= right,
-            BinaryOperator::Greater => left > right,
-            BinaryOperator::GreaterEqual => left >= right,
-            _ => unreachable!(),
-        }));
+        return Ok(ScalarValue::Boolean(ordering.is_some_and(
+            |ordering| match operator {
+                BinaryOperator::Less => ordering.is_lt(),
+                BinaryOperator::LessEqual => ordering.is_le(),
+                BinaryOperator::Greater => ordering.is_gt(),
+                BinaryOperator::GreaterEqual => ordering.is_ge(),
+                _ => unreachable!(),
+            },
+        )));
     }
-    let (left, right) = match (decimal_value(&left)?, decimal_value(&right)?) {
-        (Some(left), Some(right)) => (left, right),
-        // Mondrian treats a null operand of + and - as zero unless both are null.
-        (Some(left), None)
-            if matches!(operator, BinaryOperator::Add | BinaryOperator::Subtract) =>
-        {
-            return Ok(ScalarValue::Number(left));
-        }
-        (None, Some(right)) if operator == BinaryOperator::Add => {
-            return Ok(ScalarValue::Number(right));
-        }
-        (None, Some(right)) if operator == BinaryOperator::Subtract => {
-            return Ok(ScalarValue::Number(-right));
-        }
-        _ => return Ok(ScalarValue::Null),
+    eval_arithmetic(numeric_value(left)?, operator, numeric_value(right)?)
+}
+
+fn eval_arithmetic(
+    left: ScalarValue,
+    operator: BinaryOperator,
+    right: ScalarValue,
+) -> Result<ScalarValue> {
+    if left.is_null() || right.is_null() {
+        return Ok(match operator {
+            // Mondrian treats a null operand of + and - as zero unless both are null.
+            BinaryOperator::Add if left.is_null() => right,
+            BinaryOperator::Subtract if left.is_null() => return negate(right),
+            BinaryOperator::Add | BinaryOperator::Subtract => left,
+            // Java returns positive infinity for a null denominator whatever the sign.
+            BinaryOperator::Divide if !left.is_null() => {
+                ScalarValue::NonFinite(NonFinite::Infinity)
+            }
+            _ => ScalarValue::Null,
+        });
+    }
+    if let (ScalarValue::Number(left), ScalarValue::Number(right)) = (&left, &right) {
+        let value = match operator {
+            BinaryOperator::Add => left.checked_add(*right),
+            BinaryOperator::Subtract => left.checked_sub(*right),
+            BinaryOperator::Multiply => left.checked_mul(*right),
+            BinaryOperator::Divide if right.is_zero() => {
+                let value = match left.cmp(&Decimal::ZERO) {
+                    std::cmp::Ordering::Less => NonFinite::NegativeInfinity,
+                    std::cmp::Ordering::Equal => NonFinite::NaN,
+                    std::cmp::Ordering::Greater => NonFinite::Infinity,
+                };
+                return Ok(ScalarValue::NonFinite(value));
+            }
+            BinaryOperator::Divide => left.checked_div(*right),
+            _ => return Err(unsupported_operator(operator)),
+        };
+        return value
+            .map(ScalarValue::Number)
+            .ok_or_else(|| Error::Validation("numeric overflow".into()));
+    }
+    let (Some(left), Some(right)) = (left.as_f64(), right.as_f64()) else {
+        return Ok(ScalarValue::Null);
     };
-    let value = match operator {
-        BinaryOperator::Add => left.checked_add(right),
-        BinaryOperator::Subtract => left.checked_sub(right),
-        BinaryOperator::Multiply => left.checked_mul(right),
-        BinaryOperator::Divide => left.checked_div(right),
-        _ => {
-            return Err(Error::Unsupported(format!(
-                "scalar operator {}",
-                operator.text()
-            )));
-        }
+    from_f64(match operator {
+        BinaryOperator::Add => left + right,
+        BinaryOperator::Subtract => left - right,
+        BinaryOperator::Multiply => left * right,
+        BinaryOperator::Divide => left / right,
+        _ => return Err(unsupported_operator(operator)),
+    })
+}
+
+fn unsupported_operator(operator: BinaryOperator) -> Error {
+    Error::Unsupported(format!("scalar operator {}", operator.text()))
+}
+
+/// Reduces a value to null, a decimal or a non-finite number.
+fn numeric_value(value: ScalarValue) -> Result<ScalarValue> {
+    if matches!(value, ScalarValue::NonFinite(_)) {
+        return Ok(value);
     }
-    .ok_or_else(|| Error::Validation("numeric overflow or division by zero".into()))?;
-    Ok(ScalarValue::Number(value))
+    Ok(decimal_value(&value)?.map_or(ScalarValue::Null, ScalarValue::Number))
+}
+
+fn from_f64(value: f64) -> Result<ScalarValue> {
+    if let Some(value) = NonFinite::from_f64(value) {
+        return Ok(ScalarValue::NonFinite(value));
+    }
+    Decimal::from_f64_retain(value)
+        .map(ScalarValue::Number)
+        .ok_or_else(|| Error::Validation("numeric overflow".into()))
+}
+
+fn negate(value: ScalarValue) -> Result<ScalarValue> {
+    match numeric_value(value)? {
+        ScalarValue::Number(value) => Ok(ScalarValue::Number(-value)),
+        ScalarValue::NonFinite(value) => from_f64(-value.as_f64()),
+        value => Ok(value),
+    }
+}
+
+fn is_nan(value: &ScalarValue) -> bool {
+    matches!(value, ScalarValue::NonFinite(NonFinite::NaN))
+}
+
+fn sum_values(mut values: impl Iterator<Item = Result<ScalarValue>>) -> Result<ScalarValue> {
+    values.try_fold(ScalarValue::Number(Decimal::ZERO), |sum, value| {
+        eval_arithmetic(sum, BinaryOperator::Add, value?)
+    })
+}
+
+/// Computes a numeric set function over values that are neither null nor text.
+fn aggregate_values(function: &str, values: &[ScalarValue]) -> Result<ScalarValue> {
+    let is = |expected: &str| function.eq_ignore_ascii_case(expected);
+    if values.is_empty() {
+        return Ok(ScalarValue::Null);
+    }
+    if is("MIN") {
+        let minimum = values
+            .iter()
+            .min_by(|left, right| compare_scalar(left, right));
+        return Ok(minimum.cloned().unwrap_or(ScalarValue::Null));
+    }
+    if is("MAX") {
+        let maximum = values
+            .iter()
+            .max_by(|left, right| compare_scalar(left, right));
+        return Ok(maximum.cloned().unwrap_or(ScalarValue::Null));
+    }
+    let count = ScalarValue::Number(Decimal::from(values.len()));
+    if is("MEDIAN") {
+        let mut sorted = values.to_vec();
+        sorted.sort_by(compare_scalar);
+        let middle = sorted.len() / 2;
+        if sorted.len() % 2 == 1 {
+            return Ok(sorted.swap_remove(middle));
+        }
+        let sum = eval_arithmetic(
+            sorted[middle - 1].clone(),
+            BinaryOperator::Add,
+            sorted[middle].clone(),
+        )?;
+        let two = ScalarValue::Number(Decimal::TWO);
+        return eval_arithmetic(sum, BinaryOperator::Divide, two);
+    }
+    let total = sum_values(values.iter().cloned().map(Ok))?;
+    if is("SUM") {
+        return Ok(total);
+    }
+    let mean = eval_arithmetic(total, BinaryOperator::Divide, count)?;
+    if is("AVG") {
+        return Ok(mean);
+    }
+    let population = is("VARIANCEP") || is("STDDEVP");
+    let divisor = if population {
+        values.len()
+    } else {
+        values.len() - 1
+    };
+    if divisor == 0 {
+        return Ok(ScalarValue::Null);
+    }
+    let squares = sum_values(values.iter().map(|value| {
+        let difference = eval_arithmetic(value.clone(), BinaryOperator::Subtract, mean.clone())?;
+        eval_arithmetic(difference.clone(), BinaryOperator::Multiply, difference)
+    }))?;
+    let divisor = ScalarValue::Number(Decimal::from(divisor));
+    let variance = eval_arithmetic(squares, BinaryOperator::Divide, divisor)?;
+    if is("STDDEV") || is("STDDEVP") {
+        return from_f64(variance.as_f64().unwrap_or(f64::NAN).sqrt());
+    }
+    Ok(variance)
 }
 
 /// Compares values; an integer equals a decimal of the same magnitude.
@@ -2891,6 +3287,7 @@ fn scalar_equal(left: &ScalarValue, right: &ScalarValue) -> bool {
         | (ScalarValue::Number(number), ScalarValue::Integer(integer)) => {
             Decimal::from(*integer) == *number
         }
+        (ScalarValue::NonFinite(NonFinite::NaN), _) => false,
         _ => left == right,
     }
 }
@@ -2925,15 +3322,23 @@ fn tuple_key(tuple: &[EvalMember]) -> String {
         .join("\0")
 }
 
+/// Orders values like Java `FunUtil.compareValues`: null is less than any other value, and NaN is
+/// greater than any number but positive infinity.
 fn compare_scalar(left: &ScalarValue, right: &ScalarValue) -> std::cmp::Ordering {
-    match (left, right) {
-        (ScalarValue::Null, ScalarValue::Null) => std::cmp::Ordering::Equal,
-        (ScalarValue::Null, _) => std::cmp::Ordering::Greater,
-        (_, ScalarValue::Null) => std::cmp::Ordering::Less,
-        _ => match (decimal_value(left), decimal_value(right)) {
+    use std::cmp::Ordering;
+    let rank = |value: &ScalarValue| match value {
+        ScalarValue::Null => 0,
+        ScalarValue::NonFinite(NonFinite::NegativeInfinity) => 1,
+        ScalarValue::NonFinite(NonFinite::NaN) => 3,
+        ScalarValue::NonFinite(NonFinite::Infinity) => 4,
+        _ => 2,
+    };
+    match rank(left).cmp(&rank(right)) {
+        Ordering::Equal if rank(left) == 2 => match (decimal_value(left), decimal_value(right)) {
             (Ok(Some(left)), Ok(Some(right))) => left.cmp(&right),
             _ => left.to_string().cmp(&right.to_string()),
         },
+        ordering => ordering,
     }
 }
 
@@ -2985,6 +3390,17 @@ fn is_set_expression(expression: &Expr) -> bool {
         ]
         .iter()
         .any(|function| name.eq_ignore_ascii_case(function)),
+        _ => false,
+    }
+}
+
+fn is_numeric_literal(expression: &Expr) -> bool {
+    match expression {
+        Expr::Literal(ScalarValue::Integer(_) | ScalarValue::Number(_)) => true,
+        Expr::Unary {
+            operator: UnaryOperator::Minus,
+            expression,
+        } => is_numeric_literal(expression),
         _ => false,
     }
 }

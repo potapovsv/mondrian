@@ -12,6 +12,7 @@ async-recursion.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 mondrian = { path = "../mondrian" }
+mondrian-functions = { path = "../mondrian-functions" }
 mondrian-mdx = { path = "../mondrian-mdx" }
 mondrian-schema = { path = "../mondrian-schema" }
 mondrian-security = { path = "../mondrian-security" }

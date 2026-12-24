@@ -1,6 +1,7 @@
 use mondrian::Member;
 use mondrian_mdx::Expr;
 use mondrian_schema::{CalculatedMember, Cube, Dimension, Hierarchy, Measure};
+use std::sync::Arc;
 
 pub(crate) const ALL_LEVEL: &str = "(All)";
 pub(crate) const MEASURES_LEVEL: &str = "MeasuresLevel";
@@ -20,6 +21,8 @@ pub(crate) struct EvalMember {
     /// Index at every level from the root down; the all member has none. Comparing positions
     /// puts members in hierarchical order, parents before their children.
     pub position: Vec<usize>,
+    /// Set only on the stand-in that restricts a cell to the union of these tuples.
+    pub union: Option<Arc<Vec<Vec<EvalMember>>>>,
 }
 
 impl EvalMember {
@@ -60,6 +63,33 @@ impl EvalMember {
             calculation: None,
             is_null: false,
             position: Vec::new(),
+            union: None,
+        }
+    }
+
+    /// Creates a context entry that restricts a cell to the facts of any of `tuples`.
+    ///
+    /// It has no dimension of its own, so it neither answers nor hides a lookup by name.
+    pub fn union(tuples: Vec<Vec<EvalMember>>) -> Self {
+        Self {
+            public: Member {
+                unique_name: String::new(),
+                caption: String::new(),
+                dimension: String::new(),
+                hierarchy: String::new(),
+                level: String::new(),
+            },
+            dimension: String::new(),
+            hierarchy: String::new(),
+            foreign_key: String::new(),
+            level_index: None,
+            key: None,
+            parent_keys: Vec::new(),
+            measure: None,
+            calculation: None,
+            is_null: false,
+            position: Vec::new(),
+            union: Some(Arc::new(tuples)),
         }
     }
 
@@ -87,6 +117,7 @@ impl EvalMember {
             calculation: None,
             is_null: false,
             position: vec![position],
+            union: None,
         }
     }
 
@@ -115,6 +146,7 @@ impl EvalMember {
             is_null: false,
             // Calculated members collate after the stored members.
             position: vec![usize::MAX],
+            union: None,
         }
     }
 

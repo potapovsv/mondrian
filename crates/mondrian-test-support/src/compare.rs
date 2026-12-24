@@ -54,6 +54,7 @@ pub fn canonicalize_scalar_value(value: &ScalarValue) -> CanonicalValue {
         ScalarValue::Boolean(value) => CanonicalValue::String(value.to_string()),
         ScalarValue::Integer(value) => CanonicalValue::Number(Decimal::from(*value)),
         ScalarValue::Number(value) => CanonicalValue::Number(*value),
+        ScalarValue::NonFinite(value) => CanonicalValue::String(value.to_string()),
         ScalarValue::String(value) => CanonicalValue::String(value.clone()),
     }
 }

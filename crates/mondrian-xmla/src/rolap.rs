@@ -1833,13 +1833,23 @@ fn tabular_value_type(result: &QueryResult) -> ColumnType {
     let Some(first) = values.next() else {
         return ColumnType::String;
     };
+    let is_number =
+        |value: &&ScalarValue| matches!(value, ScalarValue::Number(_) | ScalarValue::NonFinite(_));
+    if is_number(&first) && values.clone().all(|value| is_number(&value)) {
+        let finite = matches!(first, ScalarValue::Number(_))
+            && values.all(|value| matches!(value, ScalarValue::Number(_)));
+        return if finite {
+            ColumnType::Decimal
+        } else {
+            ColumnType::Double
+        };
+    }
     let first_discriminant = std::mem::discriminant(first);
     if !values.any(|value| std::mem::discriminant(value) != first_discriminant) {
         match first {
             ScalarValue::Boolean(_) => ColumnType::Boolean,
             ScalarValue::Integer(_) => ColumnType::Long,
-            ScalarValue::Number(_) => ColumnType::Decimal,
-            ScalarValue::String(_) | ScalarValue::Null => ColumnType::String,
+            _ => ColumnType::String,
         }
     } else {
         ColumnType::String

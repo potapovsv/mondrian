@@ -304,6 +304,9 @@ fn literal(dialect: &dyn SqlDialect, value: &ScalarValue) -> Result<String> {
         ScalarValue::Number(value) => dialect
             .quote_numeric_literal(&value.to_string())
             .map_err(Into::into),
+        ScalarValue::NonFinite(value) => {
+            Err(BatchError::Sql(format!("{value} is not a SQL literal")))
+        }
         ScalarValue::String(value) => Ok(dialect.quote_string_literal(value)),
     }
 }

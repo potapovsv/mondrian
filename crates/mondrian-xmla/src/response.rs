@@ -1,6 +1,6 @@
 use crate::constants::*;
 use crate::{Content, ExecuteResult, Rowset, SessionAction, SessionHeader, XmlaError};
-use mondrian::{Axis, Member, QueryResult, ScalarValue};
+use mondrian::{Axis, Member, NonFinite, QueryResult, ScalarValue};
 use quick_xml::Writer;
 use quick_xml::events::{BytesDecl, BytesStart, BytesText, Event};
 use std::borrow::Cow;
@@ -725,8 +725,13 @@ fn axis_hierarchies(axis: &Axis) -> Vec<String> {
     hierarchies
 }
 
+/// Text of a value in XML Schema notation, which abbreviates infinity.
 fn scalar_text(value: &ScalarValue) -> String {
-    value.to_string()
+    match value {
+        ScalarValue::NonFinite(NonFinite::Infinity) => "INF".into(),
+        ScalarValue::NonFinite(NonFinite::NegativeInfinity) => "-INF".into(),
+        value => value.to_string(),
+    }
 }
 
 fn scalar_xsd_type(value: &ScalarValue) -> &'static str {
@@ -735,6 +740,7 @@ fn scalar_xsd_type(value: &ScalarValue) -> &'static str {
         ScalarValue::Boolean(_) => "xsd:boolean",
         ScalarValue::Integer(_) => "xsd:long",
         ScalarValue::Number(_) => "xsd:decimal",
+        ScalarValue::NonFinite(_) => "xsd:double",
         ScalarValue::String(_) => "xsd:string",
     }
 }

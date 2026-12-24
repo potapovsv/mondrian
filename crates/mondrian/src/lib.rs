@@ -2,7 +2,7 @@ mod result;
 mod value;
 
 pub use result::{Axis, AxisOrdinal, Cell, Member, Position, QueryResult};
-pub use value::ScalarValue;
+pub use value::{NonFinite, ScalarValue};
 
 use std::path::PathBuf;
 

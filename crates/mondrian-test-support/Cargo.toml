@@ -17,4 +17,5 @@ serde_json.workspace = true
 sqlx = { workspace = true, features = ["rust_decimal"] }
 thiserror.workspace = true
 tokio.workspace = true
+toml = "0.9"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }

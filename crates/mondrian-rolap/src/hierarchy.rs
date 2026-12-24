@@ -111,6 +111,7 @@ pub(crate) fn level_members(
             calculation: None,
             is_null: false,
             position: Vec::new(),
+            union: None,
         });
     }
     members
@@ -183,6 +184,76 @@ impl HierarchyData {
             }
         }
         None
+    }
+}
+
+/// Selects the members `Descendants` returns, by their distance from the target depth.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DescendantsFlag {
+    /// Members above, at and below the target depth.
+    Range {
+        before: bool,
+        at: bool,
+        after: bool,
+    },
+    Leaves,
+}
+
+impl DescendantsFlag {
+    pub fn parse(name: &str) -> Option<Self> {
+        let range = |before, at, after| Some(Self::Range { before, at, after });
+        match name.to_ascii_uppercase().as_str() {
+            "SELF" => range(false, true, false),
+            "AFTER" => range(false, false, true),
+            "BEFORE" => range(true, false, false),
+            "BEFORE_AND_AFTER" => range(true, false, true),
+            "SELF_AND_AFTER" => range(false, true, true),
+            "SELF_AND_BEFORE" => range(true, true, false),
+            "SELF_BEFORE_AFTER" => range(true, true, true),
+            "LEAVES" => Some(Self::Leaves),
+            _ => None,
+        }
+    }
+}
+
+impl HierarchyData {
+    /// Returns `member` and its descendants for which `accept` holds, in hierarchical order.
+    ///
+    /// `accept` gets the depth below `member` and whether the candidate has no children.
+    pub fn descendants(
+        &self,
+        member: &EvalMember,
+        accept: impl Fn(usize, bool) -> bool,
+    ) -> Vec<EvalMember> {
+        // Calculated members and measures have no children.
+        let first_level = match member.level_index {
+            Some(level) => level + 1,
+            None if member.is_all() => 0,
+            None => self.levels.len(),
+        };
+        let below = self.levels.get(first_level..).unwrap_or_default();
+        let mut result = Vec::new();
+        let candidates = std::iter::once(std::slice::from_ref(member))
+            .chain(below.iter().map(Vec::as_slice))
+            .enumerate();
+        for (depth, level) in candidates {
+            // A member has children when the next level holds a position that extends its own.
+            let parents = below
+                .get(depth)
+                .into_iter()
+                .flatten()
+                .map(|child| &child.position[..child.position.len() - 1])
+                .collect::<HashSet<_>>();
+            for candidate in level {
+                let is_descendant = candidate.position.starts_with(&member.position);
+                let is_leaf = !parents.contains(candidate.position.as_slice());
+                if is_descendant && accept(depth, is_leaf) {
+                    result.push(candidate.clone());
+                }
+            }
+        }
+        result.sort_by(|left, right| left.position.cmp(&right.position));
+        result
     }
 }
 

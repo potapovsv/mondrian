@@ -212,6 +212,7 @@ impl Display for Expr {
             }
             Self::Literal(ScalarValue::Integer(value)) => Display::fmt(value, formatter),
             Self::Literal(ScalarValue::Number(value)) => Display::fmt(value, formatter),
+            Self::Literal(ScalarValue::NonFinite(value)) => Display::fmt(value, formatter),
             Self::Literal(ScalarValue::String(value)) => {
                 write!(formatter, "'{}'", value.replace('\'', "''"))
             }

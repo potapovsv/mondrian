@@ -23,6 +23,7 @@ impl From<ScalarValue> for FormatValue {
             ScalarValue::Boolean(value) => Self::Boolean(value),
             ScalarValue::Integer(value) => Self::Number(Decimal::from(value)),
             ScalarValue::Number(value) => Self::Number(value),
+            ScalarValue::NonFinite(value) => Self::Float(value.as_f64()),
             ScalarValue::String(value) => Self::String(value),
         }
     }

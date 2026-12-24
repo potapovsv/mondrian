@@ -23,7 +23,9 @@ impl ValueType {
             FunctionValue::Scalar(mondrian::ScalarValue::Null) => Self::Null,
             FunctionValue::Scalar(mondrian::ScalarValue::Boolean(_)) => Self::Boolean,
             FunctionValue::Scalar(mondrian::ScalarValue::Integer(_)) => Self::Integer,
-            FunctionValue::Scalar(mondrian::ScalarValue::Number(_)) => Self::Number,
+            FunctionValue::Scalar(
+                mondrian::ScalarValue::Number(_) | mondrian::ScalarValue::NonFinite(_),
+            ) => Self::Number,
             FunctionValue::Scalar(mondrian::ScalarValue::String(_)) => Self::String,
             FunctionValue::Date(_) => Self::Date,
             FunctionValue::Time(_) => Self::Time,

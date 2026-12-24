@@ -66,6 +66,25 @@ MONDRIAN_TEST_MYSQL_URL='mysql://USER:PASSWORD@HOST/foodmart' \
   cargo test -p mondrian-rolap executes_real_foodmart_query -- --ignored
 ```
 
+### Results expected by the Java test suite
+
+`crates/mondrian-test-support/fixtures/java` holds queries and expected results taken from the assertions of the Java tests, one file for each test class. Create them again after a change in the Java tests:
+
+```bash
+cargo run -p mondrian-test-support --bin mondrian-extract-java-cases
+```
+
+Compare the engine with them on a populated FoodMart database:
+
+```bash
+cargo build -p mondrian-cli
+cargo run -p mondrian-test-support --bin mondrian-check-java-cases -- \
+  --database-url 'mysql://USER:PASSWORD@HOST/foodmart' \
+  --compare crates/mondrian-test-support/fixtures/java-baseline.tsv
+```
+
+The summary separates wrong results from queries that the engine does not support yet. `--filter FunctionTest.testOrder` runs a part of the cases, `--report FILE` writes one line for every case. Cases that depend on Mondrian properties or on a branch in the test run only with `--all`. Assertions against a schema that the test builds itself are not extracted.
+
 ## Java reference build
 
 See `mondrian/README.md` for the Maven build and the original integration-test configuration.

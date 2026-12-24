@@ -1,0 +1,12 @@
+[package]
+name = "mondrian-virtual"
+description = "Mondrian virtual cube definitions and deterministic query plans"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+mondrian-schema = { path = "../mondrian-schema" }
+thiserror.workspace = true

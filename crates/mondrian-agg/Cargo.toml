@@ -1,0 +1,13 @@
+[package]
+name = "mondrian-agg"
+description = "Aggregate table rules and metadata matching for Mondrian"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+mondrian-schema = { path = "../mondrian-schema" }
+regex = "1"
+thiserror.workspace = true

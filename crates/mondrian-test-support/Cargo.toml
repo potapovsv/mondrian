@@ -1,0 +1,20 @@
+[package]
+name = "mondrian-test-support"
+description = "Shared fixtures, result comparison and FoodMart SQL support for Mondrian tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+clap.workspace = true
+mondrian = { path = "../mondrian" }
+quick-xml.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx = { workspace = true, features = ["rust_decimal"] }
+thiserror.workspace = true
+tokio.workspace = true
+zip = { version = "2.2", default-features = false, features = ["deflate"] }

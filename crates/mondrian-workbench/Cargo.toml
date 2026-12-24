@@ -1,0 +1,20 @@
+[package]
+name = "mondrian-workbench"
+description = "Native Mondrian Schema Workbench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+eframe = "0.31"
+mondrian = { path = "../mondrian" }
+mondrian-rolap = { path = "../mondrian-rolap" }
+mondrian-schema = { path = "../mondrian-schema" }
+quick-xml.workspace = true
+rfd = "0.15"
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true

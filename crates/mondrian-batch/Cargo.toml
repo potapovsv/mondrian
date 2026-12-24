@@ -1,0 +1,17 @@
+[package]
+name = "mondrian-batch"
+description = "Deterministic cell request batching and segment load coordination"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+mondrian = { path = "../mondrian" }
+mondrian-cache = { path = "../mondrian-cache" }
+mondrian-sql = { path = "../mondrian-sql" }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tokio-util.workspace = true

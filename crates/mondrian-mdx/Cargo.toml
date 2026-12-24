@@ -1,0 +1,13 @@
+[package]
+name = "mondrian-mdx"
+description = "MDX lexer, AST, parser and formatter for Mondrian"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+logos.workspace = true
+mondrian = { path = "../mondrian" }
+rust_decimal.workspace = true

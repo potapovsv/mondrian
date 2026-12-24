@@ -1,0 +1,11 @@
+[package]
+name = "mondrian-sql"
+description = "SQL generation and database dialects for Mondrian"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+regex = "1"

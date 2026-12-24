@@ -1,0 +1,25 @@
+[package]
+name = "mondrian-rolap"
+description = "Rust relational OLAP execution engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-recursion.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+mondrian = { path = "../mondrian" }
+mondrian-mdx = { path = "../mondrian-mdx" }
+mondrian-schema = { path = "../mondrian-schema" }
+mondrian-security = { path = "../mondrian-security" }
+rust_decimal.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+mondrian-test-support = { path = "../mondrian-test-support" }

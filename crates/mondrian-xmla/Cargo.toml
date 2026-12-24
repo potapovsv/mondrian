@@ -1,0 +1,24 @@
+[package]
+name = "mondrian-xmla"
+description = "SOAP XML for Analysis protocol layer for Mondrian"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+clap.workspace = true
+mondrian = { path = "../mondrian" }
+mondrian-mdx = { path = "../mondrian-mdx" }
+mondrian-rolap = { path = "../mondrian-rolap" }
+mondrian-schema = { path = "../mondrian-schema" }
+quick-xml.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "net"] }

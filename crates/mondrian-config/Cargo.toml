@@ -1,0 +1,12 @@
+[package]
+name = "mondrian-config"
+description = "Typed Mondrian properties, Java properties files and connect strings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+quick-xml.workspace = true
+thiserror.workspace = true

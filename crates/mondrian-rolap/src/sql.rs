@@ -80,6 +80,21 @@ pub(crate) fn qualified_column(database: &Database, table: &str, column: &str) -
     )
 }
 
+fn level_alias<'a>(
+    level: &Level,
+    aliases: &'a HashMap<String, String>,
+    fact_alias: Option<&'a str>,
+) -> Result<&'a str> {
+    level
+        .table
+        .as_ref()
+        .and_then(|table| aliases.get(table))
+        .map(String::as_str)
+        .or(fact_alias)
+        .or_else(|| aliases.values().next().map(String::as_str))
+        .ok_or_else(|| Error::Schema(format!("cannot resolve table for level '{}'", level.name)))
+}
+
 pub(crate) fn level_expression(
     database: &Database,
     level: &Level,
@@ -98,14 +113,7 @@ pub(crate) fn level_expression(
             level.name
         )));
     }
-    let alias = level
-        .table
-        .as_ref()
-        .and_then(|table| aliases.get(table))
-        .map(String::as_str)
-        .or(fact_alias)
-        .or_else(|| aliases.values().next().map(String::as_str))
-        .ok_or_else(|| Error::Schema(format!("cannot resolve table for level '{}'", level.name)))?;
+    let alias = level_alias(level, aliases, fact_alias)?;
     Ok(qualified_column(database, alias, column))
 }
 
@@ -115,15 +123,31 @@ pub(crate) fn level_key_expression(
     aliases: &HashMap<String, String>,
     fact_alias: Option<&str>,
 ) -> Result<String> {
-    let alias = level
-        .table
-        .as_ref()
-        .and_then(|table| aliases.get(table))
-        .map(String::as_str)
-        .or(fact_alias)
-        .or_else(|| aliases.values().next().map(String::as_str))
-        .ok_or_else(|| Error::Schema(format!("cannot resolve table for level '{}'", level.name)))?;
+    let alias = level_alias(level, aliases, fact_alias)?;
     Ok(qualified_column(database, alias, &level.column))
+}
+
+/// The expression that orders the members of `level`, if it differs from the key.
+pub(crate) fn level_ordinal_expression(
+    database: &Database,
+    level: &Level,
+    aliases: &HashMap<String, String>,
+) -> Result<Option<String>> {
+    if let Some(sql) = level
+        .ordinal_expression
+        .as_ref()
+        .and_then(|expression| expression.for_dialect(database.dialect()))
+    {
+        return Ok(Some(rewrite_table_aliases(database, sql, aliases)));
+    }
+    level
+        .ordinal_column
+        .as_deref()
+        .filter(|column| !column.is_empty())
+        .map(|column| {
+            level_alias(level, aliases, None).map(|alias| qualified_column(database, alias, column))
+        })
+        .transpose()
 }
 
 pub(crate) fn measure_expression(

@@ -1,6 +1,7 @@
 mod database;
 mod engine;
 mod format;
+mod hierarchy;
 mod model;
 mod sql;
 

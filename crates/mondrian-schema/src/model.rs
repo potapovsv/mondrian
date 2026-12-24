@@ -90,6 +90,7 @@ pub struct Level {
     pub hide_member_if: Option<String>,
     pub properties: Vec<Property>,
     pub name_expression: Option<MeasureExpression>,
+    pub ordinal_expression: Option<MeasureExpression>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -128,6 +129,7 @@ pub struct CalculatedMember {
     pub format_string: Option<String>,
     pub caption: Option<String>,
     pub visible: bool,
+    pub solve_order: i32,
 }
 
 impl Schema {
@@ -404,6 +406,9 @@ impl Level {
             name_expression: element
                 .child("NameExpression")
                 .map(MeasureExpression::from_xml),
+            ordinal_expression: element
+                .child("OrdinalExpression")
+                .map(MeasureExpression::from_xml),
         }
     }
 }
@@ -472,7 +477,26 @@ impl CalculatedMember {
             }),
             caption: attr(element, "caption"),
             visible: bool_attr(element, "visible", true),
+            solve_order: Self::solve_order_from_xml(element),
         }
+    }
+
+    /// Reads the `SOLVE_ORDER` property; members without one default to 0, as in Java.
+    pub fn solve_order_from_xml(element: &XmlElement) -> i32 {
+        element
+            .children_named("CalculatedMemberProperty")
+            .find(|property| {
+                property
+                    .attr("name")
+                    .is_some_and(|name| name.eq_ignore_ascii_case("SOLVE_ORDER"))
+            })
+            .and_then(|property| {
+                property
+                    .attr("value")
+                    .or_else(|| property.attr("expression"))
+            })
+            .and_then(|value| value.trim().parse::<f64>().ok())
+            .map_or(0, |value| value as i32)
     }
 }
 

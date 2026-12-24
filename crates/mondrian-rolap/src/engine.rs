@@ -1,6 +1,9 @@
 use crate::database::Database;
 use crate::format::format_value;
-use crate::model::{EvalMember, HierarchyData, escape};
+use crate::hierarchy::{
+    calculated_member_level, level_members, level_members_sql, level_position, path_below_all,
+};
+use crate::model::{ALL_LEVEL, EvalMember, HierarchyData, MEASURES_LEVEL, escape};
 use crate::sql::{
     aggregate, measure_expression, member_predicates, qualified_column, standalone_relation,
 };
@@ -10,7 +13,7 @@ use mondrian::{
     Axis, AxisOrdinal, Cell, ConnectionConfig, Error, Position, QueryResult, Result, ScalarValue,
 };
 use mondrian_mdx::{
-    BinaryOperator, Expr, Formula, Identifier, MemberProperty, Query, UnaryOperator,
+    BinaryOperator, Expr, Formula, Identifier, MemberProperty, Query, Segment, UnaryOperator,
 };
 use mondrian_schema::{CalculatedMember, Cube, Dimension, Hierarchy, Schema};
 use mondrian_security::{Access, AccessContext, SchemaAccess};
@@ -260,6 +263,71 @@ impl Statement<'_> {
     }
 }
 
+/// A schema element whose properties an expression can read.
+enum Element {
+    Null,
+    Dimension(String),
+    Hierarchy {
+        dimension: String,
+        hierarchy: String,
+    },
+    Level {
+        dimension: String,
+        hierarchy: String,
+        level: String,
+        depth: usize,
+    },
+}
+
+impl Element {
+    fn property(&self, name: &str) -> Option<ScalarValue> {
+        let is = |expected: &str| name.eq_ignore_ascii_case(expected);
+        let quote = |name: &str| format!("[{}]", escape(name));
+        let hierarchy_unique_name = |dimension: &str, hierarchy: &str| {
+            if dimension == hierarchy {
+                quote(dimension)
+            } else {
+                format!("{}.{}", quote(dimension), quote(hierarchy))
+            }
+        };
+        let (element_name, unique_name) = match self {
+            Self::Null => return Some(ScalarValue::Null),
+            Self::Dimension(dimension) => (dimension.clone(), quote(dimension)),
+            Self::Hierarchy {
+                dimension,
+                hierarchy,
+            } => (
+                // Java names every hierarchy but the default one "Dimension.Hierarchy".
+                if dimension == hierarchy {
+                    dimension.clone()
+                } else {
+                    format!("{dimension}.{hierarchy}")
+                },
+                hierarchy_unique_name(dimension, hierarchy),
+            ),
+            Self::Level {
+                dimension,
+                hierarchy,
+                level,
+                depth,
+            } => {
+                if is("Ordinal") {
+                    return Some(ScalarValue::Integer(*depth as i64));
+                }
+                let hierarchy = hierarchy_unique_name(dimension, hierarchy);
+                (level.clone(), format!("{hierarchy}.{}", quote(level)))
+            }
+        };
+        if is("Name") || is("Caption") {
+            Some(ScalarValue::String(element_name))
+        } else if is("UniqueName") {
+            Some(ScalarValue::String(unique_name))
+        } else {
+            None
+        }
+    }
+}
+
 type EvaluatedAxes = Vec<(bool, Vec<Vec<EvalMember>>)>;
 
 struct Execution<'a> {
@@ -327,7 +395,7 @@ impl Execution<'_> {
                     if let Some(slicer) = slicer {
                         tuple.extend(slicer.clone());
                     }
-                    self.load_cell(ordinal, &tuple).await
+                    self.load_cell(ordinal, &tuple, 0).await
                 }
             })
             .buffered(8)
@@ -495,11 +563,9 @@ impl Execution<'_> {
                 if name.eq_ignore_ascii_case("Hierarchize") && args.len() == 1 =>
             {
                 let mut result = self.eval_set(&args[0], context).await?;
-                result.sort_by_key(|tuple| {
-                    tuple
-                        .iter()
-                        .map(|member| member.public.unique_name.clone())
-                        .collect::<String>()
+                result.sort_by(|left, right| {
+                    let left = left.iter().map(|member| &member.position);
+                    left.cmp(right.iter().map(|member| &member.position))
                 });
                 Ok(result)
             }
@@ -887,11 +953,8 @@ impl Execution<'_> {
         if target_level > current_level {
             return Ok(Vec::new());
         }
-        let ancestor_key = if target_level == current_level {
-            member.key.clone()
-        } else {
-            member.parent_keys.get(target_level).cloned()
-        };
+        let path = member.path();
+        let ancestor = &path[..=target_level];
         let data = self.hierarchy_data_for_member(&member).await?;
         let members = &data.levels[current_level];
         let current_position = members
@@ -903,14 +966,7 @@ impl Execution<'_> {
         Ok(members
             .iter()
             .take(current_position + 1)
-            .filter(|candidate| {
-                let candidate_ancestor = if target_level == current_level {
-                    candidate.key.clone()
-                } else {
-                    candidate.parent_keys.get(target_level).cloned()
-                };
-                candidate_ancestor == ancestor_key
-            })
+            .filter(|candidate| candidate.path().starts_with(ancestor))
             .cloned()
             .map(|member| vec![member])
             .collect())
@@ -1059,10 +1115,20 @@ impl Execution<'_> {
         )))
     }
 
+    /// Finds a level named without its dimension. A dimension of the same name wins, so
+    /// `[Store Type].Members` includes the all member of the `Store Type` dimension.
     fn find_level<'a>(
         &'a self,
         name: &str,
     ) -> Option<(&'a Dimension, String, &'a Hierarchy, usize)> {
+        if self
+            .connection
+            .schema
+            .resolve_dimension(self.cube, name)
+            .is_some()
+        {
+            return None;
+        }
         self.cube.dimensions.iter().find_map(|cube_dimension| {
             let dimension_name = match cube_dimension {
                 mondrian_schema::CubeDimension::Shared { name, .. } => name,
@@ -1105,10 +1171,7 @@ impl Execution<'_> {
                 .iter()
                 .filter(|member| member.visible)
             {
-                result.push(vec![EvalMember::calculated(
-                    member,
-                    mondrian_mdx::parse_expression(&member.formula)?,
-                )]);
+                result.push(vec![self.schema_calculated_member(member)?]);
             }
             for formula in &self.query.formulas {
                 if let Formula::Member {
@@ -1540,10 +1603,10 @@ impl Execution<'_> {
             return Ok(ancestor);
         }
         let data = self.hierarchy_data_for_member(&member).await?;
-        let source_key = member.parent_keys.get(ancestor_level).cloned();
+        let source_path = &member.parent_keys[..=ancestor_level];
         let Some(mut source) = data.levels[ancestor_level]
             .iter()
-            .find(|candidate| candidate.key == source_key)
+            .find(|candidate| candidate.path() == source_path)
             .cloned()
         else {
             return Ok(member.null_like());
@@ -1698,10 +1761,7 @@ impl Execution<'_> {
                 member.dimension.eq_ignore_ascii_case("Measures")
                     && member.name.eq_ignore_ascii_case(first)
             }) {
-                return Ok(EvalMember::calculated(
-                    calculated,
-                    mondrian_mdx::parse_expression(&calculated.formula)?,
-                ));
+                return self.schema_calculated_member(calculated);
             }
         }
         if let Some((name, expression, properties)) =
@@ -1724,10 +1784,7 @@ impl Execution<'_> {
                 member.dimension.eq_ignore_ascii_case(first)
                     && member.name.eq_ignore_ascii_case(identifier.last().unwrap())
             }) {
-                return Ok(EvalMember::calculated(
-                    calculated,
-                    mondrian_mdx::parse_expression(&calculated.formula)?,
-                ));
+                return self.schema_calculated_member(calculated);
             }
         }
         if first.eq_ignore_ascii_case("Measures") {
@@ -1769,10 +1826,7 @@ impl Execution<'_> {
                 .iter()
                 .find(|member| member.name.eq_ignore_ascii_case(name))
                 .ok_or_else(|| Error::Validation(format!("measure '{name}' not found")))?;
-            return Ok(EvalMember::calculated(
-                calculated,
-                mondrian_mdx::parse_expression(&calculated.formula)?,
-            ));
+            return self.schema_calculated_member(calculated);
         }
         let (dimension, foreign_key) =
             self.connection
@@ -1780,39 +1834,28 @@ impl Execution<'_> {
                 .resolve_dimension(self.cube, first)
                 .ok_or_else(|| Error::Validation(format!("dimension '{first}' not found")))?;
         let hierarchy = self.select_hierarchy(dimension, identifier)?;
-        let hierarchy_only = identifier.segments.len() == 2
-            && identifier.segments[1]
+        let mut path = &identifier.segments[1..];
+        if path.first().is_some_and(|segment| {
+            segment
                 .name
-                .eq_ignore_ascii_case(&hierarchy.display_name(&dimension.name));
-        if identifier.segments.len() > 1 && !hierarchy_only {
-            let last = identifier.last().unwrap();
-            if hierarchy.has_all
-                && last.eq_ignore_ascii_case(&hierarchy.all_caption(&dimension.name))
-            {
-                return Ok(EvalMember::all(dimension, hierarchy, foreign_key));
-            }
-        } else if hierarchy.has_all {
+                .eq_ignore_ascii_case(&hierarchy.display_name(&dimension.name))
+        }) {
+            path = &path[1..];
+        }
+        if path.is_empty() && hierarchy.has_all {
             return Ok(EvalMember::all(dimension, hierarchy, foreign_key));
         }
+        let Some(path) = path_below_all(dimension, hierarchy, path) else {
+            return Ok(EvalMember::all(dimension, hierarchy, foreign_key));
+        };
         let data = self
-            .load_hierarchy(dimension, hierarchy, foreign_key.clone())
+            .load_hierarchy(dimension, hierarchy, foreign_key)
             .await?;
-        if identifier.segments.len() > 1 && !hierarchy_only {
-            let last = identifier.last().unwrap();
-            for level in &data.levels {
-                if let Some(member) = level.iter().find(|member| {
-                    member
-                        .key
-                        .as_deref()
-                        .is_some_and(|key| key.eq_ignore_ascii_case(last))
-                        || member.public.caption.eq_ignore_ascii_case(last)
-                }) {
-                    return Ok(member.clone());
-                }
-            }
-            return Err(Error::Validation(format!(
-                "member '{identifier}' not found"
-            )));
+        if !path.is_empty() {
+            return data
+                .find(hierarchy, path)
+                .cloned()
+                .ok_or_else(|| Error::Validation(format!("member '{identifier}' not found")));
         }
         if let Some(default_member) = &hierarchy.default_member {
             let default_identifier = if default_member.contains('.') {
@@ -1847,25 +1890,14 @@ impl Execution<'_> {
         expression: Expr,
         properties: &[MemberProperty],
     ) -> Result<EvalMember> {
-        let dimension = name
+        let (first, rest) = name
             .segments
-            .first()
-            .map(|segment| segment.name.clone())
+            .split_first()
             .ok_or_else(|| Error::Validation("empty calculated member name".into()))?;
-        if dimension != "Measures"
-            && self
-                .connection
-                .schema
-                .resolve_dimension(self.cube, &dimension)
-                .is_none()
-        {
-            return Err(Error::Validation(format!(
-                "calculated member dimension '{dimension}' not found"
-            )));
-        }
-        let name = name
-            .last()
-            .ok_or_else(|| Error::Validation("empty calculated member name".into()))?;
+        let dimension = first.name.clone();
+        let parents = &rest[..rest.len().saturating_sub(1)];
+        let level = self.calculated_level(&dimension, parents)?;
+        let name = name.last().unwrap_or(&dimension);
         let member = CalculatedMember {
             name: name.to_owned(),
             dimension,
@@ -1876,8 +1908,54 @@ impl Execution<'_> {
                 .map(|property| property.value.to_string()),
             caption: None,
             visible: true,
+            solve_order: properties
+                .iter()
+                .find(|property| property.name.matches("SOLVE_ORDER"))
+                .and_then(|property| property.value.as_f64())
+                .map_or(0, |value| value as i32),
         };
-        Ok(EvalMember::calculated(&member, expression))
+        Ok(EvalMember::calculated(&member, expression, level))
+    }
+
+    fn schema_calculated_member(&self, member: &CalculatedMember) -> Result<EvalMember> {
+        Ok(EvalMember::calculated(
+            member,
+            mondrian_mdx::parse_expression(&member.formula)?,
+            self.calculated_level(&member.dimension, &[])?,
+        ))
+    }
+
+    /// Name of the level of a calculated member declared under `parents`.
+    fn calculated_level(&self, dimension_name: &str, parents: &[Segment]) -> Result<String> {
+        if dimension_name.eq_ignore_ascii_case("Measures") {
+            return Ok(MEASURES_LEVEL.to_owned());
+        }
+        let (dimension, _) = self
+            .connection
+            .schema
+            .resolve_dimension(self.cube, dimension_name)
+            .ok_or_else(|| {
+                Error::Validation(format!(
+                    "calculated member dimension '{dimension_name}' not found"
+                ))
+            })?;
+        let named = parents.first().and_then(|segment| {
+            dimension.hierarchies.iter().find(|hierarchy| {
+                hierarchy
+                    .display_name(&dimension.name)
+                    .eq_ignore_ascii_case(&segment.name)
+            })
+        });
+        let (hierarchy, parents) = match named {
+            Some(hierarchy) => (hierarchy, &parents[1..]),
+            None => {
+                let hierarchy = dimension.hierarchies.first().ok_or_else(|| {
+                    Error::Schema(format!("dimension '{}' has no hierarchy", dimension.name))
+                })?;
+                (hierarchy, parents)
+            }
+        };
+        Ok(calculated_member_level(dimension, hierarchy, parents))
     }
 
     fn select_hierarchy<'a>(
@@ -1917,94 +1995,23 @@ impl Execution<'_> {
         let relation = hierarchy.relation.as_ref().unwrap_or(&self.cube.fact);
         let relation_sql = standalone_relation(&self.connection.database, relation, "h");
         let mut levels = Vec::new();
-        for (level_index, level) in hierarchy.levels.iter().enumerate() {
+        for level_index in 0..hierarchy.levels.len() {
             self.check_cancellation()?;
-            let mut expressions = Vec::new();
-            for parent in hierarchy.levels.iter().take(level_index + 1) {
-                expressions.push(crate::sql::level_key_expression(
-                    &self.connection.database,
-                    parent,
-                    &relation_sql.aliases,
-                    None,
-                )?);
-            }
-            expressions.push(crate::sql::level_expression(
+            let sql = level_members_sql(
                 &self.connection.database,
-                level,
-                &relation_sql.aliases,
-                None,
-            )?);
-            let selections = expressions
-                .iter()
-                .map(|expression| {
-                    format!(
-                        "CAST({expression} AS {})",
-                        self.connection.database.string_type()
-                    )
-                })
-                .collect::<Vec<_>>();
-            let sql = format!(
-                "SELECT DISTINCT {} FROM {} ORDER BY {}",
-                selections.join(", "),
-                relation_sql.from,
-                selections.join(", ")
-            );
+                &relation_sql,
+                &hierarchy.levels[..=level_index],
+            )?;
             let rows = self.text_rows(&sql).await?;
-            let mut members = Vec::new();
-            for row in rows {
-                let Some(key_value) = row.get(level_index).and_then(Clone::clone) else {
-                    continue;
-                };
-                let caption = row
-                    .get(level_index + 1)
-                    .and_then(Clone::clone)
-                    .unwrap_or_else(|| key_value.clone());
-                let parent_keys = (0..level_index)
-                    .map(|index| row.get(index).and_then(Clone::clone).unwrap_or_default())
-                    .collect::<Vec<_>>();
-                let mut unique_parts = parent_keys.clone();
-                unique_parts.push(key_value.clone());
-                let hierarchy_prefix = if hierarchy.display_name(&dimension.name) == dimension.name
-                {
-                    format!("[{}]", escape(&dimension.name))
-                } else {
-                    format!(
-                        "[{}].[{}]",
-                        escape(&dimension.name),
-                        escape(&hierarchy.display_name(&dimension.name))
-                    )
-                };
-                let unique_name = format!(
-                    "{}.{}",
-                    hierarchy_prefix,
-                    unique_parts
-                        .iter()
-                        .map(|part| format!("[{}]", escape(part)))
-                        .collect::<Vec<_>>()
-                        .join(".")
-                );
-                members.push(EvalMember {
-                    public: mondrian::Member {
-                        unique_name,
-                        caption,
-                        dimension: dimension.name.clone(),
-                        hierarchy: hierarchy.display_name(&dimension.name),
-                        level: level.name.clone(),
-                    },
-                    dimension: dimension.name.clone(),
-                    hierarchy: hierarchy.display_name(&dimension.name),
-                    foreign_key: foreign_key.clone(),
-                    level_index: Some(level_index),
-                    key: Some(key_value),
-                    parent_keys,
-                    measure: None,
-                    calculation: None,
-                    is_null: false,
-                });
-            }
-            levels.push(members);
+            levels.push(level_members(
+                dimension,
+                hierarchy,
+                &foreign_key,
+                level_index,
+                rows,
+            ));
         }
-        let data = Arc::new(HierarchyData { levels });
+        let data = Arc::new(HierarchyData::new(levels));
         self.connection
             .hierarchy_cache
             .write()
@@ -2014,7 +2021,7 @@ impl Execution<'_> {
     }
 
     async fn children(&self, member: &EvalMember) -> Result<Vec<Vec<EvalMember>>> {
-        if member.dimension == "Measures" {
+        if member.dimension == "Measures" || member.calculation.is_some() {
             return Ok(Vec::new());
         }
         let (dimension, foreign_key) = self
@@ -2056,20 +2063,55 @@ impl Execution<'_> {
             .collect())
     }
 
-    async fn load_cell(&self, ordinal: usize, tuple: &[EvalMember]) -> Result<Cell> {
+    /// Position of the member's hierarchy in the cube; `Measures` is always first.
+    fn dimension_ordinal(&self, member: &EvalMember) -> usize {
+        if member.dimension.eq_ignore_ascii_case("Measures") {
+            return 0;
+        }
+        self.cube
+            .dimensions
+            .iter()
+            .position(|dimension| {
+                let name = match dimension {
+                    mondrian_schema::CubeDimension::Shared { name, .. } => name,
+                    mondrian_schema::CubeDimension::Private(dimension) => &dimension.name,
+                };
+                name.eq_ignore_ascii_case(&member.dimension)
+            })
+            .map_or(usize::MAX, |index| index + 1)
+    }
+
+    /// Picks the calculated member to expand first: the highest solve order, and on a tie the
+    /// one whose hierarchy comes first in the cube (Java `RolapEvaluator.expandsBefore`).
+    fn first_calculation(&self, tuple: &[EvalMember]) -> Option<usize> {
+        tuple
+            .iter()
+            .enumerate()
+            .filter_map(|(index, member)| {
+                let (calculated, _) = member.calculation.as_ref()?;
+                let hierarchy = std::cmp::Reverse(self.dimension_ordinal(member));
+                Some((calculated.solve_order, hierarchy, index))
+            })
+            .max()
+            .map(|(_, _, index)| index)
+    }
+
+    async fn load_cell(&self, ordinal: usize, tuple: &[EvalMember], depth: usize) -> Result<Cell> {
         if tuple.iter().any(|member| member.is_null) {
             return Ok(make_cell(ordinal, ScalarValue::Null, None));
         }
         let mut filters = tuple.to_vec();
-        if let Some((calculated, expression)) =
-            filters.iter().find_map(|member| member.calculation.clone())
-        {
-            let value = self.eval_scalar(&expression, &filters, 0).await?;
-            return Ok(make_cell(
-                ordinal,
-                value,
-                calculated.format_string.as_deref(),
-            ));
+        if let Some(index) = self.first_calculation(&filters) {
+            // The formula sees the default member in place of the member being expanded.
+            let member = filters.remove(index);
+            if let Some((calculated, expression)) = member.calculation {
+                let value = self.eval_scalar(&expression, &filters, depth + 1).await?;
+                return Ok(make_cell(
+                    ordinal,
+                    value,
+                    calculated.format_string.as_deref(),
+                ));
+            }
         }
         let present: HashSet<String> = filters
             .iter()
@@ -2107,14 +2149,6 @@ impl Execution<'_> {
             .ok_or_else(|| {
                 Error::Validation("query has no measure in its evaluation context".into())
             })?;
-        if let Some((calculated, expression)) = measure_member.calculation.clone() {
-            let value = self.eval_scalar(&expression, &filters, 0).await?;
-            return Ok(make_cell(
-                ordinal,
-                value,
-                calculated.format_string.as_deref(),
-            ));
-        }
         let measure = measure_member.measure.ok_or_else(|| {
             Error::Validation(
                 "selected Measures member has no stored measure or calculation".into(),
@@ -2230,6 +2264,160 @@ impl Execution<'_> {
         Ok(cell)
     }
 
+    /// Resolves an expression that denotes a dimension, hierarchy or level rather than a member.
+    async fn metadata_element(
+        &self,
+        expression: &Expr,
+        context: &[EvalMember],
+    ) -> Result<Option<Element>> {
+        let is = |name: &str, expected: &str| name.eq_ignore_ascii_case(expected);
+        let member = match expression {
+            Expr::Identifier(identifier) => return Ok(self.named_element(identifier)),
+            Expr::Property { expression, name }
+                if is(name, "Level") || is(name, "Hierarchy") || is(name, "Dimension") =>
+            {
+                self.contextual_member(expression, context).await?
+            }
+            Expr::Method {
+                expression,
+                name,
+                args,
+            } if is(name, "Levels") && args.len() == 1 => {
+                let depth = scalar_usize(&args[0])?;
+                let named = match expression.as_ref() {
+                    Expr::Identifier(identifier) => self.named_element(identifier),
+                    _ => None,
+                };
+                let (dimension, hierarchy) = match named {
+                    Some(Element::Dimension(dimension)) => (dimension.clone(), dimension),
+                    Some(Element::Hierarchy {
+                        dimension,
+                        hierarchy,
+                    }) => (dimension, hierarchy),
+                    _ => {
+                        let member = self.contextual_member(expression, context).await?;
+                        (member.dimension, member.hierarchy)
+                    }
+                };
+                return self
+                    .level_names(&dimension, &hierarchy)
+                    .into_iter()
+                    .nth(depth)
+                    .map(|level| {
+                        Some(Element::Level {
+                            dimension,
+                            hierarchy,
+                            level,
+                            depth,
+                        })
+                    })
+                    .ok_or_else(|| Error::Validation("level ordinal is outside hierarchy".into()));
+            }
+            _ => return Ok(None),
+        };
+        let Expr::Property { name, .. } = expression else {
+            return Ok(None);
+        };
+        Ok(Some(if member.is_null {
+            Element::Null
+        } else if is(name, "Dimension") {
+            Element::Dimension(member.dimension)
+        } else if is(name, "Hierarchy") {
+            Element::Hierarchy {
+                dimension: member.dimension,
+                hierarchy: member.hierarchy,
+            }
+        } else {
+            let depth = self
+                .level_names(&member.dimension, &member.hierarchy)
+                .iter()
+                .position(|level| level.eq_ignore_ascii_case(&member.public.level))
+                .unwrap_or(0);
+            Element::Level {
+                dimension: member.dimension,
+                hierarchy: member.hierarchy,
+                level: member.public.level,
+                depth,
+            }
+        }))
+    }
+
+    /// Interprets an identifier as a dimension, level or hierarchy. A level wins over a
+    /// hierarchy that shares its name, as in Java `DimensionBase.lookupChild`.
+    fn named_element(&self, identifier: &Identifier) -> Option<Element> {
+        let (first, rest) = identifier.segments.split_first()?;
+        if first.name.eq_ignore_ascii_case("Measures") {
+            return rest
+                .is_empty()
+                .then(|| Element::Dimension("Measures".into()));
+        }
+        let level_element = |dimension: &Dimension, hierarchy: &Hierarchy, index: usize| {
+            Some(Element::Level {
+                dimension: dimension.name.clone(),
+                hierarchy: hierarchy.display_name(&dimension.name),
+                level: hierarchy.levels[index].name.clone(),
+                depth: index + usize::from(hierarchy.has_all),
+            })
+        };
+        let Some((dimension, _)) = self
+            .connection
+            .schema
+            .resolve_dimension(self.cube, &first.name)
+        else {
+            let (dimension, _, hierarchy, index) =
+                self.find_level(&first.name).filter(|_| rest.is_empty())?;
+            return level_element(dimension, hierarchy, index);
+        };
+        let named_hierarchy = |segment: &Segment| {
+            dimension.hierarchies.iter().find(|hierarchy| {
+                hierarchy
+                    .display_name(&dimension.name)
+                    .eq_ignore_ascii_case(&segment.name)
+            })
+        };
+        match rest {
+            [] => Some(Element::Dimension(dimension.name.clone())),
+            [segment] => {
+                let default = dimension.hierarchies.first()?;
+                if let Some(index) = level_position(default, segment) {
+                    return level_element(dimension, default, index);
+                }
+                named_hierarchy(segment).map(|hierarchy| Element::Hierarchy {
+                    dimension: dimension.name.clone(),
+                    hierarchy: hierarchy.display_name(&dimension.name),
+                })
+            }
+            [hierarchy, level] => {
+                let hierarchy = named_hierarchy(hierarchy)?;
+                level_element(dimension, hierarchy, level_position(hierarchy, level)?)
+            }
+            _ => None,
+        }
+    }
+
+    /// Level names of a hierarchy from the top, including the all level.
+    fn level_names(&self, dimension_name: &str, hierarchy_name: &str) -> Vec<String> {
+        if dimension_name == "Measures" {
+            return vec![MEASURES_LEVEL.to_owned()];
+        }
+        self.connection
+            .schema
+            .resolve_dimension(self.cube, dimension_name)
+            .and_then(|(dimension, _)| {
+                dimension
+                    .hierarchies
+                    .iter()
+                    .find(|hierarchy| hierarchy.display_name(&dimension.name) == hierarchy_name)
+                    .or_else(|| dimension.hierarchies.first())
+            })
+            .map(|hierarchy| {
+                let all = hierarchy.has_all.then(|| ALL_LEVEL.to_owned());
+                let levels = hierarchy.levels.iter().map(|level| level.name.clone());
+                all.into_iter().chain(levels).collect()
+            })
+            .unwrap_or_default()
+    }
+
     #[async_recursion]
     async fn eval_scalar(
         &self,
@@ -2249,61 +2437,22 @@ impl Execution<'_> {
                     return self.eval_scalar(&expressions[0], tuple, depth + 1).await;
                 }
                 let mut scoped = tuple.to_vec();
-                let mut selected_measure = None;
                 for expression in expressions {
                     let member = self.contextual_member(expression, tuple).await?;
                     scoped.retain(|current| current.dimension != member.dimension);
-                    if member.dimension == "Measures" {
-                        selected_measure = Some(member.clone());
-                    }
                     scoped.push(member);
                 }
-                let member = selected_measure
-                    .ok_or_else(|| Error::Validation("scalar tuple has no measure".into()))?;
-                if let Some((_, calculation)) = member.calculation.clone() {
-                    self.eval_scalar(&calculation, &scoped, depth + 1).await
-                } else {
-                    Ok(self.load_cell(0, &scoped).await?.value)
-                }
+                Ok(self.load_cell(0, &scoped, depth + 1).await?.value)
             }
             Expr::Property { expression, name }
                 if ["NAME", "CAPTION", "UNIQUENAME", "ORDINAL"]
                     .iter()
                     .any(|property| name.eq_ignore_ascii_case(property)) =>
             {
-                if let Expr::Method {
-                    expression: hierarchy_expression,
-                    name: method,
-                    args,
-                } = expression.as_ref()
-                {
-                    if method.eq_ignore_ascii_case("Levels")
-                        && args.len() == 1
-                        && name.eq_ignore_ascii_case("Name")
-                    {
-                        let Expr::Identifier(identifier) = hierarchy_expression.as_ref() else {
-                            return Err(Error::Unsupported(
-                                "Levels requires a hierarchy identifier".into(),
-                            ));
-                        };
-                        let dimension_name = &identifier.segments[0].name;
-                        let (dimension, _) = self
-                            .connection
-                            .schema
-                            .resolve_dimension(self.cube, dimension_name)
-                            .ok_or_else(|| {
-                                Error::Validation(format!("dimension '{dimension_name}' not found"))
-                            })?;
-                        let hierarchy = self.select_hierarchy(dimension, identifier)?;
-                        let level =
-                            hierarchy
-                                .levels
-                                .get(scalar_usize(&args[0])?)
-                                .ok_or_else(|| {
-                                    Error::Validation("level ordinal is outside hierarchy".into())
-                                })?;
-                        return Ok(ScalarValue::String(level.name.clone()));
-                    }
+                if let Some(element) = self.metadata_element(expression, tuple).await? {
+                    return element.property(name).ok_or_else(|| {
+                        Error::Unsupported(format!("property {name} of {expression}"))
+                    });
                 }
                 let member = self.contextual_member(expression, tuple).await?;
                 Ok(
@@ -2326,25 +2475,10 @@ impl Execution<'_> {
                     _ => expression,
                 };
                 let member = self.contextual_member(member_expression, tuple).await?;
-                if member.is_null {
-                    return Ok(ScalarValue::Null);
-                }
-                if let Some((_, calculation)) = member.calculation.clone() {
-                    let mut scoped = tuple.to_vec();
-                    scoped.retain(|current| current.dimension != member.dimension);
-                    scoped.push(member);
-                    return self.eval_scalar(&calculation, &scoped, depth + 1).await;
-                }
-                if member.dimension != "Measures" {
-                    return Ok(member
-                        .key
-                        .map(ScalarValue::String)
-                        .unwrap_or(ScalarValue::Null));
-                }
                 let mut scoped = tuple.to_vec();
-                scoped.retain(|current| current.dimension != "Measures");
+                scoped.retain(|current| current.dimension != member.dimension);
                 scoped.push(member);
-                Ok(self.load_cell(0, &scoped).await?.value)
+                Ok(self.load_cell(0, &scoped, depth + 1).await?.value)
             }
             Expr::Unary {
                 operator,
@@ -2388,7 +2522,7 @@ impl Execution<'_> {
                 for (when, then) in branches {
                     let condition = self.eval_scalar(when, tuple, depth + 1).await?;
                     let matches = if let Some(operand) = &operand {
-                        *operand == condition
+                        scalar_equal(operand, &condition)
                     } else {
                         boolean_value(&condition)?.unwrap_or(false)
                     };
@@ -2467,32 +2601,16 @@ impl Execution<'_> {
                 if is_count && !exclude_empty {
                     return Ok(ScalarValue::Integer(set.len() as i64));
                 }
-                let value_expression = if !is_count && args.len() > 1 {
-                    args[1].clone()
-                } else {
-                    let measure = tuple
-                        .iter()
-                        .find(|member| member.dimension == "Measures" && member.measure.is_some())
-                        .and_then(|member| member.measure.as_ref())
-                        .or_else(|| {
-                            self.cube
-                                .default_measure
-                                .as_ref()
-                                .and_then(|name| self.cube.measure(name))
-                        })
-                        .or_else(|| self.cube.measures.first())
-                        .ok_or_else(|| Error::Validation("aggregate has no measure".into()))?;
-                    mondrian_mdx::parse_expression(&format!(
-                        "[Measures].[{}]",
-                        measure.name.replace(']', "]]")
-                    ))?
-                };
+                let value_expression = args.get(1).filter(|_| !is_count);
                 let mut values = Vec::new();
                 for member_tuple in set {
                     let scoped = merge_context(tuple, &member_tuple);
-                    let value = self
-                        .eval_scalar(&value_expression, &scoped, depth + 1)
-                        .await?;
+                    let value = match value_expression {
+                        Some(expression) => {
+                            self.eval_scalar(expression, &scoped, depth + 1).await?
+                        }
+                        None => self.load_cell(0, &scoped, depth + 1).await?.value,
+                    };
                     if let Some(value) = decimal_value(&value)? {
                         values.push(value);
                     }
@@ -2707,7 +2825,7 @@ fn eval_binary(
         if left.is_null() || right.is_null() {
             return Ok(ScalarValue::Null);
         }
-        let equal = left == right;
+        let equal = scalar_equal(&left, &right);
         return Ok(ScalarValue::Boolean(
             if operator == BinaryOperator::NotEqual {
                 !equal
@@ -2734,8 +2852,21 @@ fn eval_binary(
             _ => unreachable!(),
         }));
     }
-    let (Some(left), Some(right)) = (decimal_value(&left)?, decimal_value(&right)?) else {
-        return Ok(ScalarValue::Null);
+    let (left, right) = match (decimal_value(&left)?, decimal_value(&right)?) {
+        (Some(left), Some(right)) => (left, right),
+        // Mondrian treats a null operand of + and - as zero unless both are null.
+        (Some(left), None)
+            if matches!(operator, BinaryOperator::Add | BinaryOperator::Subtract) =>
+        {
+            return Ok(ScalarValue::Number(left));
+        }
+        (None, Some(right)) if operator == BinaryOperator::Add => {
+            return Ok(ScalarValue::Number(right));
+        }
+        (None, Some(right)) if operator == BinaryOperator::Subtract => {
+            return Ok(ScalarValue::Number(-right));
+        }
+        _ => return Ok(ScalarValue::Null),
     };
     let value = match operator {
         BinaryOperator::Add => left.checked_add(right),
@@ -2751,6 +2882,17 @@ fn eval_binary(
     }
     .ok_or_else(|| Error::Validation("numeric overflow or division by zero".into()))?;
     Ok(ScalarValue::Number(value))
+}
+
+/// Compares values; an integer equals a decimal of the same magnitude.
+fn scalar_equal(left: &ScalarValue, right: &ScalarValue) -> bool {
+    match (left, right) {
+        (ScalarValue::Integer(integer), ScalarValue::Number(number))
+        | (ScalarValue::Number(number), ScalarValue::Integer(integer)) => {
+            Decimal::from(*integer) == *number
+        }
+        _ => left == right,
+    }
 }
 
 fn merge_context(context: &[EvalMember], replacement: &[EvalMember]) -> Vec<EvalMember> {
@@ -2970,6 +3112,9 @@ fn prune_nonempty(
     }
     Ok((new_axes, new_cells))
 }
+
+#[cfg(test)]
+mod semantics_tests;
 
 #[cfg(test)]
 mod tests {

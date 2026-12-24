@@ -87,6 +87,7 @@ fn parse_calculated_member(element: &XmlElement) -> Result<CalculatedMember, Vir
         format_string: element.attr("formatString").map(str::to_owned),
         caption: element.attr("caption").map(str::to_owned),
         visible: bool_attr(element, "visible", true)?,
+        solve_order: CalculatedMember::solve_order_from_xml(element),
     })
 }
 

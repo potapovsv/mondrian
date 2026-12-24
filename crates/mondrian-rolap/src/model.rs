@@ -2,6 +2,9 @@ use mondrian::Member;
 use mondrian_mdx::Expr;
 use mondrian_schema::{CalculatedMember, Cube, Dimension, Hierarchy, Measure};
 
+pub(crate) const ALL_LEVEL: &str = "(All)";
+pub(crate) const MEASURES_LEVEL: &str = "MeasuresLevel";
+
 #[derive(Clone, Debug)]
 pub(crate) struct EvalMember {
     pub public: Member,
@@ -14,9 +17,17 @@ pub(crate) struct EvalMember {
     pub measure: Option<Measure>,
     pub calculation: Option<(CalculatedMember, Expr)>,
     pub is_null: bool,
+    /// Index at every level from the root down; the all member has none. Comparing positions
+    /// puts members in hierarchical order, parents before their children.
+    pub position: Vec<usize>,
 }
 
 impl EvalMember {
+    /// Keys from the root down to this member.
+    pub fn path(&self) -> Vec<String> {
+        self.parent_keys.iter().chain(&self.key).cloned().collect()
+    }
+
     pub fn all(dimension: &Dimension, hierarchy: &Hierarchy, foreign_key: String) -> Self {
         let dimension_name = dimension.name.clone();
         let hierarchy_name = hierarchy.display_name(&dimension_name);
@@ -37,7 +48,7 @@ impl EvalMember {
                 caption: caption.clone(),
                 dimension: dimension_name.clone(),
                 hierarchy: hierarchy_name,
-                level: "(All)".into(),
+                level: ALL_LEVEL.into(),
             },
             dimension: dimension_name,
             hierarchy: hierarchy.display_name(&dimension.name),
@@ -48,17 +59,23 @@ impl EvalMember {
             measure: None,
             calculation: None,
             is_null: false,
+            position: Vec::new(),
         }
     }
 
-    pub fn measure(_cube: &Cube, measure: &Measure) -> Self {
+    pub fn measure(cube: &Cube, measure: &Measure) -> Self {
+        let position = cube
+            .measures
+            .iter()
+            .position(|candidate| candidate.name == measure.name)
+            .unwrap_or(usize::MAX);
         Self {
             public: Member {
                 unique_name: format!("[Measures].[{}]", escape(&measure.name)),
                 caption: measure.name.clone(),
                 dimension: "Measures".into(),
                 hierarchy: "Measures".into(),
-                level: "(Measures)".into(),
+                level: MEASURES_LEVEL.into(),
             },
             dimension: "Measures".into(),
             hierarchy: "Measures".into(),
@@ -69,10 +86,12 @@ impl EvalMember {
             measure: Some(measure.clone()),
             calculation: None,
             is_null: false,
+            position: vec![position],
         }
     }
 
-    pub fn calculated(member: &CalculatedMember, expression: Expr) -> Self {
+    /// Creates a calculated member that belongs to `level`.
+    pub fn calculated(member: &CalculatedMember, expression: Expr, level: String) -> Self {
         let dimension = member.dimension.clone();
         Self {
             public: Member {
@@ -83,7 +102,7 @@ impl EvalMember {
                     .unwrap_or_else(|| member.name.clone()),
                 dimension: dimension.clone(),
                 hierarchy: dimension.clone(),
-                level: "(Calculated)".into(),
+                level,
             },
             dimension: dimension.clone(),
             hierarchy: dimension,
@@ -94,6 +113,8 @@ impl EvalMember {
             measure: None,
             calculation: Some((member.clone(), expression)),
             is_null: false,
+            // Calculated members collate after the stored members.
+            position: vec![usize::MAX],
         }
     }
 
@@ -112,7 +133,10 @@ impl EvalMember {
     }
 
     pub fn is_all(&self) -> bool {
-        !self.is_null && self.dimension != "Measures" && self.level_index.is_none()
+        !self.is_null
+            && self.calculation.is_none()
+            && self.dimension != "Measures"
+            && self.level_index.is_none()
     }
 }
 

@@ -310,11 +310,16 @@ fn render_numeric_section(pattern: &str, original: Decimal, negative: bool) -> R
     let first = tokens
         .iter()
         .position(|token| matches!(token, Token::Zero | Token::Hash));
-    let Some(first) = first else {
+    let Some(first_digit) = first else {
         return RenderedNumber {
             text: render_token_literals(&tokens),
             rounded_zero: false,
         };
+    };
+    // A pattern such as ".00#" starts with the decimal point, not with a digit.
+    let first = match first_digit.checked_sub(1) {
+        Some(previous) if matches!(tokens[previous], Token::Dot) => previous,
+        _ => first_digit,
     };
     let last_digit = tokens
         .iter()
@@ -541,7 +546,7 @@ fn is_string_pattern(pattern: &str) -> bool {
     let tokens = parse_tokens(pattern);
     tokens
         .iter()
-        .any(|token| matches!(token, Token::Upper | Token::Lower | Token::At))
+        .any(|token| matches!(token, Token::Upper | Token::Lower))
         && !tokens
             .iter()
             .any(|token| matches!(token, Token::Zero | Token::Hash))
@@ -551,7 +556,7 @@ fn format_string_tokens(pattern: &str, value: &str) -> Option<String> {
     let tokens = parse_tokens(pattern);
     if !tokens
         .iter()
-        .any(|token| matches!(token, Token::Upper | Token::Lower | Token::At))
+        .any(|token| matches!(token, Token::Upper | Token::Lower))
     {
         return None;
     }
@@ -560,7 +565,8 @@ fn format_string_tokens(pattern: &str, value: &str) -> Option<String> {
         match token {
             Token::Upper => output.push_str(&value.to_uppercase()),
             Token::Lower => output.push_str(&value.to_lowercase()),
-            Token::At => output.push_str(value),
+            // Mondrian treats "@" as a literal; only ">" and "<" insert the value.
+            Token::At => output.push('@'),
             Token::Literal(value) => output.push_str(&value),
             Token::Percent => output.push('%'),
             Token::Dot => output.push('.'),
@@ -657,6 +663,11 @@ fn has_date_tokens(pattern: &str) -> bool {
         }
     }
     false
+}
+
+fn push_padded(output: &mut String, value: u32, count: usize) {
+    let width = count.min(2);
+    output.push_str(&format!("{value:0width$}"));
 }
 
 fn render_date(pattern: &str, value: NaiveDateTime) -> String {
@@ -779,16 +790,8 @@ fn render_date(pattern: &str, value: NaiveDateTime) -> String {
                     };
                     push_padded(&mut output, hour, count);
                 }
-                'n' => output.push_str(if count >= 2 {
-                    &format!("{:02}", value.minute())
-                } else {
-                    &value.minute().to_string()
-                }),
-                's' => output.push_str(if count >= 2 {
-                    &format!("{:02}", value.second())
-                } else {
-                    &value.second().to_string()
-                }),
+                'n' => push_padded(&mut output, value.minute(), count),
+                's' => push_padded(&mut output, value.second(), count),
                 'q' => output.push_str(&((value.month() - 1) / 3 + 1).to_string()),
                 'w' if count == 1 => {
                     output.push_str(&(value.weekday().num_days_from_sunday() + 1).to_string())

@@ -37,11 +37,21 @@ fn conversion_math_and_null_semantics_match_vba_cases() {
     assert_eq!(fix(-1.7), -1);
     assert_eq!(c_int(2.5), 2);
     assert_eq!(c_int(3.5), 4);
-    assert_eq!(round(1.005, 2), 1.01);
+    // Expected values were produced by the Java formula: 1.005 * 100 is below 100.5.
+    assert_eq!(round(1.005, 2), 1.0);
+    assert_eq!(round(2.5, 0), 3.0);
+    assert_eq!(round(-2.5, 0), -2.0);
+    assert_eq!(round(-1.25, 1), -1.2);
+    assert_eq!(round(123.45, -1), 120.0);
     assert_eq!(hex(255), "FF");
     assert_eq!(oct(8), "10");
     assert_eq!(val(" 1615 198th Street"), 1_615_198.0);
-    assert_eq!(val("&HFFFF"), -1.0);
+    // The remaining cases are taken from VbaTest.testVal.
+    assert_eq!(val(" -  1615 198th Street N.E."), -1_615_198.0);
+    assert_eq!(val(" 1615 . 198th Street N.E."), 1615.198);
+    assert_eq!(val(" 1615 . 19 . 8th Street N.E."), 1615.19);
+    assert_eq!(val("&HFFFF"), 65_535.0);
+    assert_eq!(val("&O1234"), 668.0);
     close(call("Abs", vec![number(-2.5)]), 2.5, 1e-12);
     close(call("Sqr", vec![number(9.0)]), 3.0, 1e-12);
     close(

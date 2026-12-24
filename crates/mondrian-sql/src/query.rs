@@ -309,11 +309,11 @@ impl<'d> SqlQuery<'d> {
         collate_nulls_last: bool,
     ) -> Result<bool> {
         validate_expression("ORDER BY", expression)?;
-        let expression = if self.dialect.requires_order_by_alias() && alias.is_some() {
-            self.dialect
-                .quote_identifier(alias.expect("checked alias"))?
-        } else {
-            expression.to_owned()
+        let expression = match alias {
+            Some(alias) if self.dialect.requires_order_by_alias() => {
+                self.dialect.quote_identifier(alias)?
+            }
+            _ => expression.to_owned(),
         };
         let item =
             self.dialect

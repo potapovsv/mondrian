@@ -39,7 +39,7 @@ impl Clock for SystemClock {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ManualClock {
     now: Mutex<ClockTime>,
 }
@@ -62,6 +62,12 @@ impl ManualClock {
 
     pub fn set(&self, time: ClockTime) {
         *self.now.lock().unwrap_or_else(|error| error.into_inner()) = time;
+    }
+}
+
+impl Default for ManualClock {
+    fn default() -> Self {
+        Self::new(SystemTime::UNIX_EPOCH)
     }
 }
 

@@ -2471,6 +2471,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mondrian-monitor"
+version = "9.3.0"
+dependencies = [
+ "thiserror 2.0.24",
+ "tracing",
+]
+
+[[package]]
 name = "mondrian-rolap"
 version = "9.3.0"
 dependencies = [

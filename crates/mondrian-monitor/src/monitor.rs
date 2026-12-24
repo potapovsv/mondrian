@@ -2,7 +2,7 @@ use crate::*;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use thiserror::Error;
 
 pub const DEFAULT_HISTORY_LIMIT: usize = 1024;
@@ -135,10 +135,11 @@ impl Monitor {
             return Err(error);
         }
         state.event_sequence += 1;
+        let sequence = state.event_sequence;
         push_bounded(
             &mut state.history.events,
             HistoricalEvent {
-                sequence: state.event_sequence,
+                sequence,
                 event: event.clone(),
             },
             self.inner.history_limit,
@@ -156,7 +157,8 @@ impl Monitor {
             time: self.now(),
             connection_id,
         });
-        self.record(event).expect("generated connection ID must be unique");
+        self.record(event)
+            .expect("generated connection ID must be unique");
         connection_id
     }
 
@@ -167,7 +169,10 @@ impl Monitor {
         }))
     }
 
-    pub fn start_statement(&self, connection_id: ConnectionId) -> Result<StatementId, MonitorError> {
+    pub fn start_statement(
+        &self,
+        connection_id: ConnectionId,
+    ) -> Result<StatementId, MonitorError> {
         let statement_id = StatementId(next(&self.inner.next_statement));
         self.record(Event::StatementStart(StatementEvent {
             time: self.now(),
@@ -388,7 +393,6 @@ impl Monitor {
                     error_kind: None,
                 })
                 .collect(),
-            ..CurrentInfo::default()
         };
         MonitorSnapshot {
             captured_at: now.timestamp,
@@ -408,7 +412,7 @@ impl Monitor {
         self.inner.clock.now()
     }
 
-    pub(crate) fn record_scope(
+    pub fn record_scope(
         &self,
         execution_id: ExecutionId,
         name: &'static str,
@@ -432,20 +436,15 @@ impl Default for Monitor {
     }
 }
 
-fn apply_event(
-    state: &mut State,
-    event: &Event,
-    history_limit: usize,
-) -> Result<(), MonitorError> {
+fn apply_event(state: &mut State, event: &Event, history_limit: usize) -> Result<(), MonitorError> {
     match event {
         Event::ConnectionStart(event) => {
             if state.connections.contains_key(&event.connection_id) {
                 return Err(MonitorError::DuplicateConnection(event.connection_id));
             }
-            state.connections.insert(
-                event.connection_id,
-                ActiveConnection { start: event.time },
-            );
+            state
+                .connections
+                .insert(event.connection_id, ActiveConnection { start: event.time });
             state.counters.connection_start_count += 1;
         }
         Event::ConnectionEnd(event) => {
@@ -454,7 +453,9 @@ fn apply_event(
                 .values()
                 .any(|statement| statement.connection_id == event.connection_id)
             {
-                return Err(MonitorError::ConnectionHasOpenStatements(event.connection_id));
+                return Err(MonitorError::ConnectionHasOpenStatements(
+                    event.connection_id,
+                ));
             }
             let connection = state
                 .connections
@@ -502,9 +503,14 @@ fn apply_event(
                 .values()
                 .any(|execution| execution.statement_id == event.statement_id)
             {
-                return Err(MonitorError::StatementHasRunningExecutions(event.statement_id));
+                return Err(MonitorError::StatementHasRunningExecutions(
+                    event.statement_id,
+                ));
             }
-            let statement = state.statements.remove(&event.statement_id).expect("checked active");
+            let statement = state
+                .statements
+                .remove(&event.statement_id)
+                .expect("checked active");
             state.counters.statement_end_count += 1;
             push_bounded(
                 &mut state.history.statements,
@@ -574,7 +580,10 @@ fn apply_event(
                 .get(&event.execution_id)
                 .ok_or(MonitorError::UnknownExecution(event.execution_id))?;
             ended_timing(execution.start, event.time)?;
-            let execution = state.executions.remove(&event.execution_id).expect("checked active");
+            let execution = state
+                .executions
+                .remove(&event.execution_id)
+                .expect("checked active");
             let sql_ids = state
                 .sql_statements
                 .iter()
@@ -625,7 +634,12 @@ fn apply_event(
                     execute_duration: Duration::ZERO,
                 },
             );
-            state.executions.get_mut(&event.execution_id).expect("checked active").counters.sql_statement_start_count += 1;
+            state
+                .executions
+                .get_mut(&event.execution_id)
+                .expect("checked active")
+                .counters
+                .sql_statement_start_count += 1;
             state.counters.sql_statement_start_count += 1;
         }
         Event::SqlStatementExecute(event) => {
@@ -635,7 +649,10 @@ fn apply_event(
                 .ok_or(MonitorError::UnknownSqlStatement(event.sql_statement_id))?;
             ended_timing(sql.start, event.time)?;
             sql.execute_duration += event.duration;
-            let execution = state.executions.get_mut(&sql.execution_id).expect("SQL parent is active");
+            let execution = state
+                .executions
+                .get_mut(&sql.execution_id)
+                .expect("SQL parent is active");
             execution.counters.sql_statement_execute_count += 1;
             execution.counters.sql_execute_duration += event.duration;
             state.counters.sql_statement_execute_count += 1;
@@ -746,4 +763,34 @@ fn next(sequence: &AtomicU64) -> u64 {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_lifecycle_updates_snapshot_and_rejects_a_second_end() {
+        let clock = Arc::new(ManualClock::default());
+        let monitor = Monitor::with_clock(DEFAULT_HISTORY_LIMIT, clock.clone());
+
+        let connection = monitor.start_connection();
+        clock.advance(Duration::from_secs(5));
+        assert_eq!(monitor.snapshot().current.connections.len(), 1);
+
+        monitor.end_connection(connection).unwrap();
+        assert_eq!(
+            monitor.end_connection(connection),
+            Err(MonitorError::UnknownConnection(connection))
+        );
+
+        let snapshot = monitor.snapshot();
+        assert!(snapshot.current.connections.is_empty());
+        assert_eq!(snapshot.history.connections.len(), 1);
+        assert_eq!(snapshot.counters.connection_start_count, 1);
+        assert_eq!(snapshot.counters.connection_end_count, 1);
+        assert_eq!(snapshot.counters.rejected_event_count, 1);
+        let sequences = snapshot.history.events.iter().map(|event| event.sequence);
+        assert_eq!(sequences.collect::<Vec<_>>(), [1, 2]);
+    }
 }

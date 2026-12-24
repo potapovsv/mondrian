@@ -153,6 +153,8 @@ fn strings_and_non_numeric_values_follow_excel_rules() {
     check(">\\f\\i\\x\\e\\d<", "hello", "HELLOfixedhello");
     check("@", "Foo Bar", "Foo Bar");
     check("<@", "hello", "hello@");
+    check("@", decimal("123.45"), "@");
+    check("<E", decimal("123.45"), "123.45E");
     check("<>", "Foo Bar", "foo barFOO BAR");
     check("\"fixed\"", "hello", "hello");
     check("$#", "Foo Bar", "Foo Bar");

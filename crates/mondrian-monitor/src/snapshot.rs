@@ -1,6 +1,5 @@
 use crate::{
-    Completion, ConnectionId, Event, ExecutionId, SqlPurpose, SqlStatementId,
-    StatementId,
+    Completion, ConnectionId, Event, ExecutionId, SqlPurpose, SqlStatementId, StatementId,
 };
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};

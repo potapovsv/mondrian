@@ -1,6 +1,6 @@
 use crate::{
-    EvalError, Format, FormatValue, FunctionRegistry, FunctionSignature,
-    FunctionValue, Result, ValueType,
+    EvalError, Format, FormatValue, FunctionRegistry, FunctionSignature, FunctionValue, Result,
+    ValueType,
 };
 use chrono::{Datelike, Months, NaiveDate, NaiveDateTime, Timelike};
 use rust_decimal::Decimal;
@@ -14,9 +14,18 @@ pub fn fix(number: f64) -> i64 {
     number.trunc() as i64
 }
 
+/// Rounds like `Vba.round` in Java, where `Math.round` sends halves towards
+/// positive infinity.
 pub fn round(number: f64, digits: i32) -> f64 {
     let factor = 10_f64.powi(digits);
-    (number * factor).round() / factor
+    let scaled = number * factor;
+    let rounded = scaled.round();
+    let rounded = if scaled - rounded == 0.5 {
+        rounded + 1.0
+    } else {
+        rounded
+    };
+    rounded / factor
 }
 
 pub fn c_int(number: f64) -> i64 {
@@ -50,7 +59,7 @@ pub fn val(value: &str) -> f64 {
             .take_while(char::is_ascii_hexdigit)
             .collect::<String>();
         return i32::from_str_radix(&digits, 16)
-            .map(|value| f64::from(value))
+            .map(f64::from)
             .unwrap_or(0.0);
     }
     if let Some(octal) = compact
@@ -62,20 +71,19 @@ pub fn val(value: &str) -> f64 {
             .take_while(|character| matches!(character, '0'..='7'))
             .collect::<String>();
         return i32::from_str_radix(&digits, 8)
-            .map(|value| f64::from(value))
+            .map(f64::from)
             .unwrap_or(0.0);
     }
-    let mut end = 0;
-    for (index, character) in compact.char_indices() {
-        if character.is_ascii_digit()
-            || matches!(character, '+' | '-' | '.' | 'e' | 'E')
-            || (matches!(character, 'd' | 'D') && end > 0)
-        {
-            end = index + character.len_utf8();
-        } else {
-            break;
-        }
-    }
+    // Same prefix as the Java pattern "-?[0-9]*[.]?[0-9]*": no exponent, one point.
+    let mut seen_point = false;
+    let end = compact
+        .char_indices()
+        .find(|(index, character)| match character {
+            '-' => *index > 0,
+            '.' => std::mem::replace(&mut seen_point, true),
+            _ => !character.is_ascii_digit(),
+        })
+        .map_or(compact.len(), |(index, _)| index);
     compact[..end].parse().unwrap_or(0.0)
 }
 
@@ -417,7 +425,7 @@ pub fn irr(cashflows: &[f64], guess: f64) -> Result<f64> {
     }
     let mut low = -0.999_999_999;
     let mut high = 1.0_f64.max(guess.abs() * 2.0);
-    let npv_at = |rate| {
+    let npv_at = |rate: f64| {
         cashflows
             .iter()
             .enumerate()
@@ -484,16 +492,6 @@ fn unary_number(arguments: &[FunctionValue], function: fn(f64) -> f64) -> Result
         return Ok(FunctionValue::null());
     }
     FunctionValue::from_f64(function(arguments[0].as_f64()?))
-}
-
-fn binary_number(
-    arguments: &[FunctionValue],
-    function: fn(f64, f64) -> f64,
-) -> Result<FunctionValue> {
-    if arguments.iter().any(FunctionValue::is_null) {
-        return Ok(FunctionValue::null());
-    }
-    FunctionValue::from_f64(function(arguments[0].as_f64()?, arguments[1].as_f64()?))
 }
 
 fn signature(parameters: Vec<ValueType>, return_type: ValueType) -> FunctionSignature {

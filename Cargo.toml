@@ -10,6 +10,7 @@ members = [
     "crates/mondrian-batch",
     "crates/mondrian-config",
     "crates/mondrian-functions",
+    "crates/mondrian-monitor",
     "crates/mondrian-virtual",
     "crates/mondrian-xmla",
     "crates/mondrian-rolap",

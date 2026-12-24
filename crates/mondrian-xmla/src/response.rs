@@ -741,6 +741,7 @@ fn scalar_xsd_type(value: &ScalarValue) -> &'static str {
 
 fn cell_property_name(name: &str) -> String {
     match name {
+        "VALUE" => "Value".into(),
         "FORMATTED_VALUE" => "FmtValue".into(),
         "BACK_COLOR" => "BackColor".into(),
         "FORE_COLOR" => "ForeColor".into(),

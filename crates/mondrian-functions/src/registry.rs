@@ -202,12 +202,13 @@ pub trait UserDefinedFunction: Send + Sync {
     }
 }
 
+type Evaluator = dyn Fn(&[FunctionValue], &dyn EvalContext) -> Result<FunctionValue> + Send + Sync;
+
 pub struct NativeFunction {
     name: String,
     description: String,
     signature: FunctionSignature,
-    evaluator:
-        Arc<dyn Fn(&[FunctionValue], &dyn EvalContext) -> Result<FunctionValue> + Send + Sync>,
+    evaluator: Arc<Evaluator>,
 }
 
 impl NativeFunction {

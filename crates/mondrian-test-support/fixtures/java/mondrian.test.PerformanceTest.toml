@@ -5,6 +5,7 @@ source = "mondrian/test/PerformanceTest.java"
 name = "testInMemoryCalc#1"
 line = 483
 kind = "query"
+requires = "branch"
 mdx = """
 with member [Measures].[Typical Store Sales] as
   Max(

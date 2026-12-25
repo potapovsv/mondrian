@@ -336,6 +336,7 @@ fn extract(names: &[String], sources: &[(String, Vec<(Token, usize)>)]) -> Extra
                     method: &method,
                     properties: changes_properties,
                     replaced_context: false,
+                    may_have_returned: false,
                     assertions: 0,
                 };
                 reader.read(&tokens[body], &mut file.cases, &mut extraction.skipped);
@@ -378,6 +379,8 @@ struct MethodReader<'a> {
     properties: bool,
     /// Whether the test has replaced the context of its class.
     replaced_context: bool,
+    /// Whether a branch above may have left the method, as `if (!Bug.Fixed) { return; }` does.
+    may_have_returned: bool,
     assertions: usize,
 }
 
@@ -406,6 +409,7 @@ impl MethodReader<'_> {
                 Token::Word(word) if word == "return" => {
                     // The rest of the method runs only for some property values.
                     self.properties |= blocks.iter().any(|block| block.checks_properties);
+                    self.may_have_returned |= blocks.iter().any(|block| block.is_branch);
                 }
                 Token::Word(word) if word == "setTestContext" => self.replaced_context = true,
                 Token::Word(word) if word == "propSaver" => {
@@ -448,7 +452,7 @@ impl MethodReader<'_> {
                     kind: case.kind,
                     requires: if self.properties {
                         Some(Requirement::Properties)
-                    } else if blocks.iter().any(|block| block.is_branch) {
+                    } else if self.may_have_returned || blocks.iter().any(|block| block.is_branch) {
                         Some(Requirement::Branch)
                     } else {
                         None

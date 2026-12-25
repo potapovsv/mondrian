@@ -434,7 +434,11 @@ async fn previous_and_next_members_cross_parents() {
     ] {
         assert_eq!(
             row_names(&connection, &format!("{{{expression}}}")).await,
-            [expected],
+            // A null member is no element of a set.
+            Some(expected)
+                .filter(|name| !name.is_empty())
+                .into_iter()
+                .collect::<Vec<_>>(),
             "{expression}"
         );
     }
@@ -755,7 +759,11 @@ async fn parent_siblings_and_ancestor_reach_the_all_member() {
     ] {
         assert_eq!(
             row_names(&connection, &format!("{{{expression}}}")).await,
-            [expected],
+            // A null member is no element of a set.
+            Some(expected)
+                .filter(|name| !name.is_empty())
+                .into_iter()
+                .collect::<Vec<_>>(),
             "{expression}"
         );
     }
@@ -927,4 +935,48 @@ async fn formats_and_order_match_java_on_foodmart() {
         "Order({[Time].[Year].Members}, [Measures].[Unit Sales])",
     );
     assert_eq!(years.await, ["[Time].[1998]", "[Time].[1997]"]);
+}
+
+#[tokio::test]
+async fn ranges_handle_the_all_member_null_ends_and_reversed_ends() {
+    let connection = sales().await;
+    for (set, expected) in [
+        // The all level holds one member.
+        (
+            "{[Store Type] : [Store Type]}",
+            vec!["[Store Type].[All Store Types]"],
+        ),
+        // A null end makes the range empty.
+        ("{[Time].[1997] : [Time].[1998].NextMember}", vec![]),
+        ("{[Time].[1997].PrevMember : [Time].[1998]}", vec![]),
+        // Ends given backwards still list the members in hierarchy order.
+        (
+            "{[Time].[1997].[Q4] : [Time].[1997].[Q1]}",
+            vec!["[Time].[1997].[Q1]", "[Time].[1997].[Q4]"],
+        ),
+    ] {
+        assert_eq!(row_names(&connection, set).await, expected, "{set}");
+    }
+}
+
+#[tokio::test]
+async fn queries_reject_a_hierarchy_used_twice() {
+    let connection = sales().await;
+    for (mdx, message) in [
+        (
+            "SELECT {[Time].[1997]} ON COLUMNS, {[Time].[1998]} ON ROWS FROM [Sales]",
+            "Hierarchy '[Time]' appears in more than one independent axis.",
+        ),
+        (
+            "SELECT {([Time].[1997], [Time].[1998])} ON COLUMNS FROM [Sales]",
+            "Tuple contains more than one member of hierarchy '[Time]'.",
+        ),
+        (
+            "SELECT {[Time].[1997], [Store Type].[Supermarket]} ON COLUMNS FROM [Sales]",
+            "All arguments to function '{}' must have same hierarchy.",
+        ),
+    ] {
+        let error = connection.execute(mdx).await.unwrap_err().to_string();
+        assert!(error.contains(message), "{mdx}: {error}");
+    }
 }

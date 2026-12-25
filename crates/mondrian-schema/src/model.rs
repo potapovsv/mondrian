@@ -88,6 +88,8 @@ pub struct Level {
     pub unique_members: bool,
     pub level_type: Option<String>,
     pub hide_member_if: Option<String>,
+    /// Column of the parent key; it makes the level a parent-child hierarchy.
+    pub parent_column: Option<String>,
     pub properties: Vec<Property>,
     pub name_expression: Option<MeasureExpression>,
     pub ordinal_expression: Option<MeasureExpression>,
@@ -395,6 +397,7 @@ impl Level {
             unique_members: bool_attr(element, "uniqueMembers", false),
             level_type: attr(element, "levelType"),
             hide_member_if: attr(element, "hideMemberIf"),
+            parent_column: attr(element, "parentColumn"),
             properties: element
                 .children_named("Property")
                 .map(|property| Property {

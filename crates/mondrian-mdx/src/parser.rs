@@ -350,9 +350,15 @@ impl<'a> Parser<'a> {
             None
         };
         if let Some(operator) = operator {
+            // NOT binds weaker than a comparison: `NOT a = b` negates the comparison.
+            let expression = if operator == UnaryOperator::Not {
+                self.parse_binary(3)?
+            } else {
+                self.parse_unary()?
+            };
             return Ok(Expr::Unary {
                 operator,
-                expression: Box::new(self.parse_unary()?),
+                expression: Box::new(expression),
             });
         }
         self.parse_primary()

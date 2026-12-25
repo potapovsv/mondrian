@@ -50,6 +50,7 @@ Row #9: 7,718.678
 name = "testNamedSetOnMember#1"
 line = 93
 kind = "query"
+requires = "branch"
 mdx = """
 WITH
     MEMBER [Measures].[Profit]

@@ -613,6 +613,7 @@ expected = "true"
 name = "testIsEmpty#3"
 line = 619
 kind = "value"
+requires = "branch"
 mdx = """with member [Measures].[Foo] as 'Iif (IsEmpty(([Time].currentMember.Parent, [Measures].[Unit Sales])),"true","false")' select {[Measures].[Foo]} on columns from Sales"""
 expected = "false"
 
@@ -620,6 +621,7 @@ expected = "false"
 name = "testIsEmpty#4"
 line = 622
 kind = "value"
+requires = "branch"
 mdx = """with member [Measures].[Foo] as 'Iif (IsEmpty(([Time].currentMember, [Measures].[Unit Sales])),"true","false")' select {[Measures].[Foo]} on columns from Sales"""
 expected = "false"
 
@@ -627,6 +629,7 @@ expected = "false"
 name = "testIsEmpty#5"
 line = 630
 kind = "value"
+requires = "branch"
 mdx = """
 with member [Measures].[Foo] as 'Iif (IsEmpty(
  ([Time].[1997].[Q4].[12],
@@ -638,6 +641,7 @@ expected = "true"
 name = "testIsEmpty#6"
 line = 636
 kind = "value"
+requires = "branch"
 mdx = """
 with member [Measures].[Foo] as 'Iif (IsEmpty(
  ([Time].[1997].[Q4].[11],
@@ -649,6 +653,7 @@ expected = "false"
 name = "testIsEmpty#7"
 line = 645
 kind = "query"
+requires = "branch"
 mdx = """
 WITH SET [empty set] AS '{}'
  MEMBER [Measures].[Set Size] AS 'Count([empty set])'
@@ -660,6 +665,7 @@ expected = ""
 name = "testIsEmpty#8"
 line = 651
 kind = "query"
+requires = "branch"
 mdx = """
 WITH SET [empty set] AS '{}'
 WITH MEMBER [Measures].[Set Size] AS 'Count([empty set])'
@@ -1810,6 +1816,7 @@ expected = "[Store].[All Stores]"
 name = "testNamedSetCurrentOrdinalWithOrder#1"
 line = 2232
 kind = "query"
+requires = "branch"
 mdx = """
 with set [Time Regular] as [Time].[Time].Members
  set [Time Reversed] as Order([Time Regular], [Time Regular].CurrentOrdinal, BDESC)
@@ -1893,6 +1900,7 @@ Row #0: 266,773
 name = "testNamedSetCurrentOrdinalWithGenerate#1"
 line = 2320
 kind = "query"
+requires = "branch"
 mdx = """
  with set [Time Regular] as [Time].[Time].Members
 set [Every Other Time] as
@@ -1946,6 +1954,7 @@ Row #0:
 name = "testNamedSetCurrentOrdinalWithFilter#1"
 line = 2374
 kind = "query"
+requires = "branch"
 mdx = """
 with set [Time Regular] as [Time].[Time].Members
  set [Time Subset] as    Filter([Time Regular], [Time Regular].CurrentOrdinal = 3                       or [Time Regular].CurrentOrdinal = 5)
@@ -4488,6 +4497,7 @@ expected = """
 name = "testDescendantsParentChildLeaves#1"
 line = 4845
 kind = "axis"
+requires = "branch"
 mdx = "select {Descendants([Employees].[All Employees].[Sheri Nowmer].[Michael Spence], [Employees].[Employee Id], LEAVES)} on columns from HR"
 expected = """
 [Employees].[Sheri Nowmer].[Michael Spence].[Daniel Wolter].[Michael John Troyer].[Mary Sandidge].[John Brooks]
@@ -4580,6 +4590,7 @@ expected = """
 name = "testDescendantsParentChildLeaves#2"
 line = 5008
 kind = "axis"
+requires = "branch"
 mdx = "select {Descendants([Employees], 1, LEAVES)} on columns from HR"
 expected = ""
 
@@ -4587,6 +4598,7 @@ expected = ""
 name = "testDescendantsParentChildLeaves#3"
 line = 5010
 kind = "axis"
+requires = "branch"
 mdx = "select {Descendants([Employees], 2, LEAVES)} on columns from HR"
 expected = """
 [Employees].[Sheri Nowmer].[Roberta Damstra].[Jennifer Cooper]
@@ -4610,6 +4622,7 @@ expected = """
 name = "testDescendantsParentChildLeaves#4"
 line = 5029
 kind = "axis"
+requires = "branch"
 mdx = "select {Descendants([Employees], 3, LEAVES)} on columns from HR"
 expected = """
 [Employees].[Sheri Nowmer].[Roberta Damstra].[Jennifer Cooper]
@@ -4633,6 +4646,7 @@ expected = """
 name = "testDescendantsParentChildLeaves#5"
 line = 5049
 kind = "axis"
+requires = "branch"
 mdx = "select {Descendants([Employees].[Sheri Nowmer].[Roberta Damstra], 1, LEAVES)} on columns from HR"
 expected = """
 [Employees].[Sheri Nowmer].[Roberta Damstra].[Jennifer Cooper]
@@ -4644,6 +4658,7 @@ expected = """
 name = "testDescendantsParentChildLeaves#6"
 line = 5057
 kind = "axis"
+requires = "branch"
 mdx = "select {Descendants([Employees].[All Employees].[Sheri Nowmer].[Donna Arnold].[Howard Bechard], 0, LEAVES)} on columns from HR"
 expected = "[Employees].[Sheri Nowmer].[Donna Arnold].[Howard Bechard]"
 
@@ -4651,6 +4666,7 @@ expected = "[Employees].[Sheri Nowmer].[Donna Arnold].[Howard Bechard]"
 name = "testDescendantsParentChildLeaves#7"
 line = 5060
 kind = "axis"
+requires = "branch"
 mdx = "select {Descendants([Employees].[All Employees].[Sheri Nowmer].[Donna Arnold].[Howard Bechard], 1, LEAVES)} on columns from HR"
 expected = "[Employees].[Sheri Nowmer].[Donna Arnold].[Howard Bechard]"
 
@@ -4658,6 +4674,7 @@ expected = "[Employees].[Sheri Nowmer].[Donna Arnold].[Howard Bechard]"
 name = "testDescendantsParentChildLeaves#8"
 line = 5064
 kind = "value"
+requires = "branch"
 mdx = "with member [Measures].[Foo] as 'Count(Descendants([Employees], 2, LEAVES))' select {[Measures].[Foo]} on columns from HR"
 expected = "16"
 
@@ -4665,6 +4682,7 @@ expected = "16"
 name = "testDescendantsParentChildLeaves#9"
 line = 5066
 kind = "value"
+requires = "branch"
 mdx = "with member [Measures].[Foo] as 'Count(Descendants([Employees], 3, LEAVES))' select {[Measures].[Foo]} on columns from HR"
 expected = "16"
 
@@ -4672,6 +4690,7 @@ expected = "16"
 name = "testDescendantsParentChildLeaves#10"
 line = 5068
 kind = "value"
+requires = "branch"
 mdx = "with member [Measures].[Foo] as 'Count(Descendants([Employees], 4, LEAVES))' select {[Measures].[Foo]} on columns from HR"
 expected = "63"
 
@@ -4679,6 +4698,7 @@ expected = "63"
 name = "testDescendantsParentChildLeaves#11"
 line = 5070
 kind = "value"
+requires = "branch"
 mdx = "with member [Measures].[Foo] as 'Count(Descendants([Employees], 999, LEAVES))' select {[Measures].[Foo]} on columns from HR"
 expected = "1,044"
 
@@ -4686,6 +4706,7 @@ expected = "1,044"
 name = "testDescendantsParentChildLeaves#12"
 line = 5076
 kind = "value"
+requires = "branch"
 mdx = "with member [Measures].[Foo] as 'Count(Descendants([Employees], -1, LEAVES))' select {[Measures].[Foo]} on columns from HR"
 expected = "1,044"
 

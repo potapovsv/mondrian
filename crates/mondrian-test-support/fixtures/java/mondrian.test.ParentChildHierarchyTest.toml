@@ -210,6 +210,7 @@ Row #9: 1
 name = "testParentChildDescendantsLeavesTop#1"
 line = 560
 kind = "query"
+requires = "branch"
 mdx = """
 with set [Leaves] as 'Descendants([Employees].[All Employees], 15, LEAVES)'
  set [Parents] as 'Generate([Leaves], {[Employees].CurrentMember.Parent})'
@@ -394,6 +395,7 @@ Row #14: Anne Tuck
 name = "testHierarchyFalseCycle#1"
 line = 676
 kind = "query"
+requires = "branch"
 mdx = """
 SELECT {[Employees].[All Employees].Children} on columns,
  {[Measures].[Org Salary]} on rows

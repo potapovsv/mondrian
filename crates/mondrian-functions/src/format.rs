@@ -400,10 +400,12 @@ fn render_numeric_section(pattern: &str, original: Decimal, negative: bool) -> R
     if has_grouping(&tokens, first, last_digit) {
         integer = group_digits(&integer, &tokens[first..dot.unwrap_or(core_end)]);
     }
-    let mut output = render_token_literals(&tokens[..first]);
+    // The sign precedes the text in front of the digits: -$4,289.24.
+    let mut output = String::new();
     if rounded.is_sign_negative() && !rounded_zero {
         output.push('-');
     }
+    output.push_str(&render_token_literals(&tokens[..first]));
     output.push_str(&integer);
     if dot.is_some() {
         output.push('.');

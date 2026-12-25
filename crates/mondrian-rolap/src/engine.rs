@@ -21,6 +21,7 @@ use mondrian_schema::{CalculatedMember, Cube, Dimension, Hierarchy, Measure, Sch
 use mondrian_security::{Access, AccessContext, SchemaAccess};
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -266,6 +267,7 @@ impl Statement<'_> {
 }
 
 /// A schema element whose properties an expression can read.
+#[derive(Eq, PartialEq)]
 enum Element {
     Null,
     Dimension(String),
@@ -467,6 +469,13 @@ impl<'a> CellQuery<'a> {
 
 type EvaluatedAxes = Vec<(bool, Vec<Vec<EvalMember>>)>;
 
+/// Where a calculated member stands: its hierarchy, its level and the name it continues.
+struct CalculatedPlace {
+    hierarchy: String,
+    level: String,
+    parent_unique_name: String,
+}
+
 struct Execution<'a> {
     connection: &'a Connection,
     cube: &'a Cube,
@@ -483,10 +492,27 @@ impl Execution<'_> {
             None => None,
         };
         let slicer_context = slicer.clone().unwrap_or_default();
+        // A slicer with a null member selects no facts: every cell is empty.
+        let null_slicer = slicer_context.iter().any(|member| member.is_null);
         let mut evaluated_axes: Vec<(usize, bool, Vec<Vec<EvalMember>>)> = Vec::new();
         for axis in &self.query.axes {
             let positions = self.eval_set(&axis.expression, &slicer_context).await?;
             evaluated_axes.push((axis.ordinal, axis.non_empty, positions));
+        }
+        let mut on_axes = HashSet::new();
+        let first_tuples = evaluated_axes
+            .iter()
+            .filter_map(|(_, _, positions)| positions.first())
+            .chain(&slicer);
+        for tuple in first_tuples {
+            for member in tuple.iter().filter(|member| member.union.is_none()) {
+                if !on_axes.insert(hierarchy_key(member)) {
+                    return Err(Error::Validation(format!(
+                        "Hierarchy '{}' appears in more than one independent axis.",
+                        hierarchy_label(member)
+                    )));
+                }
+            }
         }
         let max_ordinal = self
             .query
@@ -524,6 +550,9 @@ impl Execution<'_> {
                 let slicer = &slicer;
                 async move {
                     self.check_cancellation()?;
+                    if null_slicer {
+                        return Ok(make_cell(ordinal, ScalarValue::Null, None));
+                    }
                     let coordinates = coordinates(ordinal, lengths);
                     let mut tuple = Vec::new();
                     for (axis_index, coordinate) in coordinates.iter().enumerate() {
@@ -551,9 +580,11 @@ impl Execution<'_> {
             .collect();
         let slicer = slicer.map(|members| Axis {
             ordinal: AxisOrdinal::Slicer,
-            positions: vec![Position {
-                members: members.into_iter().map(|member| member.public).collect(),
-            }],
+            positions: if null_slicer {
+                Vec::new()
+            } else {
+                vec![public_position(members)]
+            },
         });
         Ok(QueryResult {
             axes: public_axes,
@@ -580,6 +611,16 @@ impl Execution<'_> {
                         _ => None,
                     })
             {
+                let names_set = |expression: &Expr| {
+                    matches!(expression, Expr::Identifier(identifier)
+                        if self.query.formulas.iter().any(|formula| matches!(formula,
+                            Formula::Set { name, .. } if identifier_eq(name, identifier))))
+                };
+                if !names_set(set_expression) && is_not_set(set_expression) {
+                    return Err(Error::Validation(format!(
+                        "Set expression '{identifier}' must be a set"
+                    )));
+                }
                 let key = identifier.to_string().to_lowercase();
                 {
                     let mut stack = self.named_set_stack.lock().unwrap();
@@ -597,12 +638,32 @@ impl Execution<'_> {
         }
         match expression {
             Expr::Set(expressions) => {
-                let mut result = Vec::new();
+                let mut result: Vec<Vec<EvalMember>> = Vec::new();
                 for expression in expressions {
-                    if is_set_expression(expression) {
+                    let start = result.len();
+                    // A set of the query hides a dimension of the same name.
+                    let names_set = matches!(expression, Expr::Identifier(identifier)
+                        if self.query.formulas.iter().any(|formula| matches!(formula,
+                            Formula::Set { name, .. } if identifier_eq(name, identifier))));
+                    if names_set || is_set_expression(expression) {
                         result.extend(self.eval_set(expression, context).await?);
                     } else {
-                        result.push(self.eval_tuple_in_context(expression, context).await?);
+                        let tuple = self.eval_tuple_in_context(expression, context).await?;
+                        // A null member, or a tuple that holds one, is no element of a set.
+                        if !tuple.iter().any(|member| member.is_null) {
+                            result.push(tuple);
+                        }
+                    }
+                    if let (Some(first), Some(added)) = (result.first(), result.get(start)) {
+                        if !first
+                            .iter()
+                            .map(hierarchy_key)
+                            .eq(added.iter().map(hierarchy_key))
+                        {
+                            return Err(Error::Validation(
+                                "All arguments to function '{}' must have same hierarchy.".into(),
+                            ));
+                        }
                     }
                 }
                 Ok(result)
@@ -619,15 +680,7 @@ impl Execution<'_> {
             } => {
                 let left = self.eval_set(left, context).await?;
                 let right = self.eval_set(right, context).await?;
-                let mut result = Vec::with_capacity(left.len() * right.len());
-                for left_tuple in left {
-                    for right_tuple in &right {
-                        let mut tuple = left_tuple.clone();
-                        tuple.extend(right_tuple.clone());
-                        result.push(tuple);
-                    }
-                }
-                Ok(result)
+                cross_join(left, &right)
             }
             Expr::Binary {
                 left,
@@ -636,6 +689,10 @@ impl Execution<'_> {
             } => {
                 let first = self.contextual_member(left, context).await?;
                 let last = self.contextual_member(right, context).await?;
+                // A range with a null endpoint is empty, whatever the other endpoint is.
+                if first.is_null || last.is_null {
+                    return Ok(Vec::new());
+                }
                 if first.dimension != last.dimension
                     || first.hierarchy != last.hierarchy
                     || first.level_index != last.level_index
@@ -644,8 +701,19 @@ impl Execution<'_> {
                         "range endpoints must share a level".into(),
                     ));
                 }
+                let Some(level_index) = first.level_index else {
+                    // The all level holds one member, so the range is that member. Measures
+                    // and calculated members have no stored level to enumerate.
+                    return if first.is_all() && last.is_all() {
+                        Ok(vec![vec![first]])
+                    } else {
+                        Err(Error::Unsupported(
+                            "range over measures or calculated members".into(),
+                        ))
+                    };
+                };
                 let data = self.hierarchy_data_for_member(&first).await?;
-                let members = &data.levels[first.level_index.unwrap()];
+                let members = &data.levels[level_index];
                 let start = members
                     .iter()
                     .position(|member| member.public.unique_name == first.public.unique_name);
@@ -658,9 +726,9 @@ impl Execution<'_> {
                         .cloned()
                         .map(|member| vec![member])
                         .collect()),
+                    // Endpoints given backwards still list the members in hierarchy order.
                     (Some(start), Some(end)) => Ok(members[end..=start]
                         .iter()
-                        .rev()
                         .cloned()
                         .map(|member| vec![member])
                         .collect()),
@@ -686,15 +754,7 @@ impl Execution<'_> {
                 }
                 let left = self.eval_set(&args[0], context).await?;
                 let right = self.eval_set(&args[1], context).await?;
-                let mut result = Vec::with_capacity(left.len() * right.len());
-                for left_tuple in left {
-                    for right_tuple in &right {
-                        let mut tuple = left_tuple.clone();
-                        tuple.extend(right_tuple.clone());
-                        result.push(tuple);
-                    }
-                }
-                Ok(result)
+                cross_join(left, &right)
             }
             Expr::Function { name, args }
                 if name.eq_ignore_ascii_case("Hierarchize") && args.len() == 1 =>
@@ -844,10 +904,16 @@ impl Execution<'_> {
             {
                 let set = self.eval_set(&args[0], context).await?;
                 let count = scalar_usize(&args[1])?;
-                if args.len() == 2 {
-                    return Ok(set.into_iter().take(count).collect());
-                }
                 let descending = name.eq_ignore_ascii_case("TopCount");
+                if args.len() == 2 {
+                    // Without a value the set keeps its order: the first or the last members.
+                    let skipped = if descending {
+                        0
+                    } else {
+                        set.len().saturating_sub(count)
+                    };
+                    return Ok(set.into_iter().skip(skipped).take(count).collect());
+                }
                 Ok(self
                     .sort_by_value(set, &args[2], descending, context)
                     .await?
@@ -938,15 +1004,27 @@ impl Execution<'_> {
                     })
                     .transpose()?;
                 let mut result = Vec::new();
-                for tuple in set {
-                    let drill = target_level.as_ref().is_none_or(|level| {
-                        tuple
-                            .iter()
-                            .any(|member| member.public.level.eq_ignore_ascii_case(level))
-                    });
+                for (index, tuple) in set.iter().enumerate() {
+                    // A member followed by one of its descendants is drilled already.
+                    let is_drilled = match (tuple.as_slice(), set.get(index + 1).map(Vec::as_slice))
+                    {
+                        ([member], Some([next])) => {
+                            hierarchy_key(member) == hierarchy_key(next)
+                                && next.level_index.is_some()
+                                && next.position.len() > member.position.len()
+                                && next.position.starts_with(&member.position)
+                        }
+                        _ => false,
+                    };
+                    let drill = !is_drilled
+                        && target_level.as_ref().is_none_or(|level| {
+                            tuple
+                                .iter()
+                                .any(|member| member.public.level.eq_ignore_ascii_case(level))
+                        });
                     result.push(tuple.clone());
                     if drill {
-                        for member in &tuple {
+                        for member in tuple {
                             result.extend(self.children(member).await?);
                         }
                     }
@@ -1137,6 +1215,15 @@ impl Execution<'_> {
             .ok_or_else(|| {
                 Error::Validation(format!("dimension '{}' not found", member.dimension))
             })?;
+        if level_expression.is_none()
+            && dimension.dimension_type.as_deref() != Some("TimeDimension")
+        {
+            let mut function = name.to_ascii_lowercase();
+            function[..1].make_ascii_uppercase();
+            return Err(Error::Validation(format!(
+                "Argument to function '{function}' must belong to Time hierarchy"
+            )));
+        }
         let hierarchy = dimension
             .hierarchies
             .iter()
@@ -1408,6 +1495,18 @@ impl Execution<'_> {
             .resolve_dimension(self.cube, dimension_name)
             .ok_or_else(|| Error::Validation(format!("dimension '{dimension_name}' not found")))?;
         let hierarchy = self.select_hierarchy(dimension, identifier)?;
+        let names_all_level = identifier
+            .segments
+            .iter()
+            .skip(1)
+            .any(|segment| segment.name.eq_ignore_ascii_case(ALL_LEVEL));
+        if hierarchy.has_all && names_all_level {
+            return Ok(vec![vec![EvalMember::all(
+                dimension,
+                hierarchy,
+                foreign_key,
+            )]]);
+        }
         let data = self
             .load_hierarchy(dimension, hierarchy, foreign_key.clone())
             .await?;
@@ -1468,6 +1567,7 @@ impl Execution<'_> {
                 for expression in expressions {
                     members.push(self.contextual_member(expression, context).await?);
                 }
+                check_tuple(&members)?;
                 Ok(members)
             }
             Expr::Method {
@@ -1646,9 +1746,8 @@ impl Execution<'_> {
     ) -> Result<EvalMember> {
         let member = if let Some(expression) = args.get(1) {
             self.contextual_member(expression, context).await?
-        } else if let Some(current) = context.iter().find(|member| member.dimension != "Measures") {
-            current.clone()
         } else {
+            // Without a member the period is taken below the current time member.
             let cube_dimension = self
                 .cube
                 .dimensions
@@ -1677,6 +1776,30 @@ impl Execution<'_> {
             let level_name = identifier
                 .last()
                 .ok_or_else(|| Error::Validation("empty period level".into()))?;
+            if let Some(Element::Level {
+                dimension,
+                hierarchy,
+                ..
+            }) = self.named_element(identifier)
+            {
+                let level_key = (dimension.to_lowercase(), hierarchy.to_lowercase());
+                if level_key != hierarchy_key(&member) {
+                    let level_hierarchy = Element::Hierarchy {
+                        dimension,
+                        hierarchy,
+                    }
+                    .property("UniqueName");
+                    return Err(Error::Validation(format!(
+                        "The <level> and <member> arguments to {name} must be from the same \
+                         hierarchy. The level was from '{}' but the member was from '{}'.",
+                        match level_hierarchy {
+                            Some(ScalarValue::String(name)) => name,
+                            _ => String::new(),
+                        },
+                        hierarchy_label(&member)
+                    )));
+                }
+            }
             let (dimension, _) = self
                 .connection
                 .schema
@@ -1697,10 +1820,11 @@ impl Execution<'_> {
                 .position(|level| level.name.eq_ignore_ascii_case(level_name))
                 .ok_or_else(|| Error::Validation(format!("level '{level_name}' not found")))?
         } else {
-            member.level_index.unwrap_or(0)
+            // Without a level the period is a child of the member.
+            member.level_index.map_or(0, |level| level + 1)
         };
         let mut current = member.clone();
-        if member.level_index.is_some_and(|level| target_level < level) {
+        if member.is_null || member.level_index.is_some_and(|level| target_level < level) {
             return Ok(member.null_like());
         }
         while current.level_index.unwrap_or(0) < target_level {
@@ -2089,7 +2213,20 @@ impl Execution<'_> {
                 )
         };
         let parents = &rest[..rest.len().saturating_sub(1)];
-        let level = self.calculated_level(&dimension, parents)?;
+        let parent = Identifier {
+            segments: name.segments[..name.segments.len() - 1].to_vec(),
+        };
+        let parent_is_calculated = self.query.formulas.iter().any(|formula| {
+            matches!(formula, Formula::Member { name, .. } if identifier_eq(name, &parent))
+        });
+        if parent_is_calculated {
+            return Err(Error::Validation(format!(
+                "The '{parent}' calculated member cannot be used as a parent of another \
+                 calculated member."
+            )));
+        }
+        let place =
+            self.calculated_place(&dimension, parents, name.last().unwrap_or(&dimension))?;
         let name = name.last().unwrap_or(&dimension);
         let member = CalculatedMember {
             name: name.to_owned(),
@@ -2109,21 +2246,40 @@ impl Execution<'_> {
                 .and_then(|property| property.value.as_f64())
                 .map_or(0, |value| value as i32),
         };
-        Ok(EvalMember::calculated(&member, expression, level))
+        let mut member = EvalMember::calculated(&member, expression, place.level);
+        // The unique name continues the name of the parent, as for a stored member.
+        member.public.unique_name = format!(
+            "{}.[{}]",
+            place.parent_unique_name,
+            escape(&member.public.caption)
+        );
+        member.public.hierarchy.clone_from(&place.hierarchy);
+        member.hierarchy = place.hierarchy;
+        Ok(member)
     }
 
     fn schema_calculated_member(&self, member: &CalculatedMember) -> Result<EvalMember> {
         Ok(EvalMember::calculated(
             member,
             mondrian_mdx::parse_expression(&member.formula)?,
-            self.calculated_level(&member.dimension, &[])?,
+            self.calculated_place(&member.dimension, &[], &member.name)?
+                .level,
         ))
     }
 
-    /// Name of the level of a calculated member declared under `parents`.
-    fn calculated_level(&self, dimension_name: &str, parents: &[Segment]) -> Result<String> {
+    /// Hierarchy, level and parent name of a calculated member declared under `parents`.
+    fn calculated_place(
+        &self,
+        dimension_name: &str,
+        parents: &[Segment],
+        member_name: &str,
+    ) -> Result<CalculatedPlace> {
         if dimension_name.eq_ignore_ascii_case("Measures") {
-            return Ok(MEASURES_LEVEL.to_owned());
+            return Ok(CalculatedPlace {
+                hierarchy: "Measures".to_owned(),
+                level: MEASURES_LEVEL.to_owned(),
+                parent_unique_name: "[Measures]".to_owned(),
+            });
         }
         let (dimension, _) = self
             .connection
@@ -2150,7 +2306,39 @@ impl Execution<'_> {
                 (hierarchy, parents)
             }
         };
-        Ok(calculated_member_level(dimension, hierarchy, parents))
+        let hierarchy_name = hierarchy.display_name(&dimension.name);
+        let mut parent_unique_name = format!("[{}]", escape(&dimension.name));
+        if hierarchy_name != dimension.name {
+            write!(parent_unique_name, ".[{}]", escape(&hierarchy_name)).ok();
+        }
+        let hierarchy_unique_name = parent_unique_name.clone();
+        // The all member and a level name add nothing to the names of the members below.
+        let below_all = path_below_all(dimension, hierarchy, parents).unwrap_or_default();
+        let named_level = below_all
+            .first()
+            .is_some_and(|segment| level_position(hierarchy, segment).is_some());
+        for segment in below_all.iter().skip(usize::from(named_level)) {
+            write!(parent_unique_name, ".[{}]", escape(&segment.name)).ok();
+        }
+        // Below a member of the lowest level there is no level for a calculated member; a
+        // parent-child level is as deep as its data.
+        let parent_depth = below_all.len() - usize::from(named_level);
+        let is_parent_child = hierarchy
+            .levels
+            .iter()
+            .any(|level| level.parent_column.is_some());
+        if parent_depth >= hierarchy.levels.len() && !is_parent_child {
+            return Err(Error::Validation(format!(
+                "The '[{}]' calculated member cannot be created because its parent is at the \
+                 lowest level in the {hierarchy_unique_name} hierarchy.",
+                escape(member_name)
+            )));
+        }
+        Ok(CalculatedPlace {
+            level: calculated_member_level(dimension, hierarchy, parents),
+            hierarchy: hierarchy_name,
+            parent_unique_name,
+        })
     }
 
     fn select_hierarchy<'a>(
@@ -2545,6 +2733,9 @@ impl Execution<'_> {
         let is = |name: &str, expected: &str| name.eq_ignore_ascii_case(expected);
         let member = match expression {
             Expr::Identifier(identifier) => return Ok(self.named_element(identifier)),
+            Expr::Function { name, args } if is(name, "Dimensions") && args.len() == 1 => {
+                return self.dimensions_element(&args[0]);
+            }
             Expr::Property { expression, name }
                 if is(name, "Level") || is(name, "Hierarchy") || is(name, "Dimension") =>
             {
@@ -2590,14 +2781,27 @@ impl Execution<'_> {
         let Expr::Property { name, .. } = expression else {
             return Ok(None);
         };
-        Ok(Some(if member.is_null {
-            Element::Null
-        } else if is(name, "Dimension") {
+        Ok(Some(if is(name, "Dimension") {
             Element::Dimension(member.dimension)
         } else if is(name, "Hierarchy") {
             Element::Hierarchy {
                 dimension: member.dimension,
                 hierarchy: member.hierarchy,
+            }
+        } else if member.is_null {
+            // The null member of a hierarchy stands at its top level.
+            match self
+                .level_names(&member.dimension, &member.hierarchy)
+                .into_iter()
+                .next()
+            {
+                Some(level) => Element::Level {
+                    dimension: member.dimension,
+                    hierarchy: member.hierarchy,
+                    level,
+                    depth: 0,
+                },
+                None => Element::Null,
             }
         } else {
             let depth = self.member_depth(&member);
@@ -2608,6 +2812,113 @@ impl Execution<'_> {
                 depth,
             }
         }))
+    }
+
+    /// Answers `left IS right` for dimensions, hierarchies, levels, members and tuples; `None`
+    /// when the operands are none of these.
+    async fn same_object(
+        &self,
+        left: &Expr,
+        right: &Expr,
+        context: &[EvalMember],
+    ) -> Result<Option<bool>> {
+        for side in [left, right] {
+            if let Expr::Literal(value) = side {
+                let kind = match value {
+                    ScalarValue::String(_) => "<String>",
+                    _ => "<Numeric Expression>",
+                };
+                return Err(Error::Validation(format!(
+                    "No function matches signature '{kind} IS {kind}'"
+                )));
+            }
+        }
+        // A bare dimension name is a member when the other operand is one.
+        let is_metadata = |element: &Option<Element>, expression: &Expr| match element {
+            Some(Element::Dimension(_)) => !matches!(expression, Expr::Identifier(_)),
+            Some(_) => true,
+            None => false,
+        };
+        let left_element = self.metadata_element(left, context).await.ok().flatten();
+        let right_element = self.metadata_element(right, context).await.ok().flatten();
+        if is_metadata(&left_element, left) || is_metadata(&right_element, right) {
+            return Ok(Some(
+                left_element.is_some() && left_element == right_element,
+            ));
+        }
+        let (Ok(left), Ok(right)) = (
+            self.eval_tuple_in_context(left, context).await,
+            self.eval_tuple_in_context(right, context).await,
+        ) else {
+            return Ok(None);
+        };
+        // Tuples are the same when they hold the same members, in whatever order.
+        let identity = |tuple: &[EvalMember]| {
+            let mut members = tuple
+                .iter()
+                .map(|member| {
+                    (
+                        hierarchy_key(member),
+                        member.is_null,
+                        member.public.unique_name.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            members.sort();
+            members
+        };
+        Ok(Some(identity(&left) == identity(&right)))
+    }
+
+    /// The hierarchy that `Dimensions` selects by its position in the cube or by its name.
+    fn dimensions_element(&self, argument: &Expr) -> Result<Option<Element>> {
+        match argument {
+            Expr::Literal(ScalarValue::String(name)) => {
+                Ok(match mondrian_mdx::parse_expression(name) {
+                    Ok(Expr::Identifier(identifier)) => self.named_element(&identifier),
+                    _ => self.named_element(&Identifier::new(name)),
+                })
+            }
+            Expr::Literal(ScalarValue::Number(index)) => {
+                let index = index
+                    .to_string()
+                    .parse::<usize>()
+                    .map_err(|_| Error::Validation("Dimensions index must be an integer".into()))?;
+                let measures = std::iter::once(("Measures".to_owned(), "Measures".to_owned()));
+                let hierarchies = self.cube.dimensions.iter().flat_map(|dimension| {
+                    let name = match dimension {
+                        mondrian_schema::CubeDimension::Shared { name, .. } => name,
+                        mondrian_schema::CubeDimension::Private(dimension) => &dimension.name,
+                    };
+                    self.connection
+                        .schema
+                        .resolve_dimension(self.cube, name)
+                        .into_iter()
+                        .flat_map(|(dimension, _)| {
+                            dimension.hierarchies.iter().map(|hierarchy| {
+                                (
+                                    dimension.name.clone(),
+                                    hierarchy.display_name(&dimension.name),
+                                )
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                });
+                measures
+                    .chain(hierarchies)
+                    .nth(index)
+                    .map(|(dimension, hierarchy)| {
+                        Some(Element::Hierarchy {
+                            dimension,
+                            hierarchy,
+                        })
+                    })
+                    .ok_or_else(|| {
+                        Error::Validation(format!("dimension index {index} is outside cube"))
+                    })
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Interprets an identifier as a dimension, level or hierarchy. A level wins over a
@@ -2854,6 +3165,11 @@ impl Execution<'_> {
                 operator,
                 right,
             } => {
+                if *operator == BinaryOperator::Is {
+                    if let Some(same) = self.same_object(left, right, tuple).await? {
+                        return Ok(ScalarValue::Boolean(same));
+                    }
+                }
                 let left = self.eval_scalar(left, tuple, depth + 1).await?;
                 let right = self.eval_scalar(right, tuple, depth + 1).await?;
                 eval_binary(left, *operator, right)
@@ -3292,6 +3608,63 @@ fn scalar_equal(left: &ScalarValue, right: &ScalarValue) -> bool {
     }
 }
 
+/// Identifies the hierarchy of a member; names of hierarchies are case-insensitive.
+fn hierarchy_key(member: &EvalMember) -> (String, String) {
+    (
+        member.dimension.to_lowercase(),
+        member.hierarchy.to_lowercase(),
+    )
+}
+
+/// The hierarchy of a member as error messages name it.
+fn hierarchy_label(member: &EvalMember) -> String {
+    if member.hierarchy == member.dimension {
+        format!("[{}]", escape(&member.dimension))
+    } else {
+        format!(
+            "[{}].[{}]",
+            escape(&member.dimension),
+            escape(&member.hierarchy)
+        )
+    }
+}
+
+/// A tuple holds at most one member of a hierarchy.
+fn check_tuple(tuple: &[EvalMember]) -> Result<()> {
+    let mut seen = HashSet::new();
+    for member in tuple.iter().filter(|member| member.union.is_none()) {
+        if !seen.insert(hierarchy_key(member)) {
+            return Err(Error::Validation(format!(
+                "Tuple contains more than one member of hierarchy '{}'.",
+                hierarchy_label(member)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Pairs every tuple of `left` with every tuple of `right`.
+fn cross_join(
+    left: Vec<Vec<EvalMember>>,
+    right: &[Vec<EvalMember>],
+) -> Result<Vec<Vec<EvalMember>>> {
+    // The tuples of a set share their hierarchies, so the first pair speaks for all.
+    if let (Some(first), Some(second)) = (left.first(), right.first()) {
+        let mut tuple = first.clone();
+        tuple.extend(second.iter().cloned());
+        check_tuple(&tuple)?;
+    }
+    let mut result = Vec::with_capacity(left.len() * right.len());
+    for left_tuple in left {
+        for right_tuple in right {
+            let mut tuple = left_tuple.clone();
+            tuple.extend(right_tuple.iter().cloned());
+            result.push(tuple);
+        }
+    }
+    Ok(result)
+}
+
 fn merge_context(context: &[EvalMember], replacement: &[EvalMember]) -> Vec<EvalMember> {
     let mut result = context.to_vec();
     for member in replacement {
@@ -3390,6 +3763,28 @@ fn is_set_expression(expression: &Expr) -> bool {
         ]
         .iter()
         .any(|function| name.eq_ignore_ascii_case(function)),
+        _ => false,
+    }
+}
+
+/// Whether the expression is plainly a member, a tuple or a value, and so no set.
+fn is_not_set(expression: &Expr) -> bool {
+    match expression {
+        Expr::Literal(_) | Expr::Unary { .. } | Expr::Identifier(_) => true,
+        Expr::Tuple(items) => items.len() != 1 || is_not_set(&items[0]),
+        Expr::Property { name, .. } => [
+            "CURRENTMEMBER",
+            "DEFAULTMEMBER",
+            "PARENT",
+            "PREVMEMBER",
+            "NEXTMEMBER",
+            "FIRSTCHILD",
+            "LASTCHILD",
+            "FIRSTSIBLING",
+            "LASTSIBLING",
+        ]
+        .iter()
+        .any(|property| name.eq_ignore_ascii_case(property)),
         _ => false,
     }
 }

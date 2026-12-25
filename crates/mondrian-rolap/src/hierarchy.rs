@@ -86,16 +86,14 @@ pub(crate) fn level_members(
             .collect::<Vec<_>>();
         let mut path = parent_keys.clone();
         path.push(key.clone());
-        let unique_name = path.iter().fold(prefix.clone(), |name, part| {
-            format!("{name}.[{}]", escape(part))
-        });
         // An ordinal or a name that varies within one key must not repeat the member.
         if !seen.insert(path) {
             continue;
         }
         members.push(EvalMember {
             public: mondrian::Member {
-                unique_name,
+                // `HierarchyData::new` appends the names from the root down to the member.
+                unique_name: prefix.clone(),
                 caption,
                 dimension: dimension.name.clone(),
                 hierarchy: hierarchy_name.clone(),
@@ -120,16 +118,32 @@ pub(crate) fn level_members(
 impl HierarchyData {
     /// Records where every member stands in its hierarchy; `levels` must be in load order.
     pub fn new(mut levels: Vec<Vec<EvalMember>>) -> Self {
-        let mut parents: HashMap<Vec<String>, Vec<usize>> = HashMap::new();
+        let mut parents: HashMap<Vec<String>, (Vec<usize>, String)> = HashMap::new();
         for (level_index, members) in levels.iter_mut().enumerate() {
             let mut current = HashMap::with_capacity(members.len());
             for (index, member) in members.iter_mut().enumerate() {
-                member.position = parents
-                    .get(&member.parent_keys)
-                    .cloned()
-                    .unwrap_or_else(|| vec![usize::MAX; level_index]);
-                member.position.push(index);
-                current.insert(member.path(), member.position.clone());
+                // A unique name is the names from the root down, as in Java; keys take the
+                // place of the names only above a member whose parent has no row of its own.
+                let (mut position, parent_name) = match parents.get(&member.parent_keys) {
+                    Some((position, name)) => (position.clone(), name.clone()),
+                    None => (
+                        vec![usize::MAX; level_index],
+                        member
+                            .parent_keys
+                            .iter()
+                            .fold(member.public.unique_name.clone(), |name, key| {
+                                format!("{name}.[{}]", escape(key))
+                            }),
+                    ),
+                };
+                position.push(index);
+                member.position = position;
+                member.public.unique_name =
+                    format!("{parent_name}.[{}]", escape(&member.public.caption));
+                current.insert(
+                    member.path(),
+                    (member.position.clone(), member.public.unique_name.clone()),
+                );
             }
             parents = current;
         }
@@ -265,8 +279,8 @@ impl<'a, I> FindSegment<'a> for I
 where
     I: Iterator<Item = &'a EvalMember>,
 {
-    /// Matches a `&[key]` by key, and a name by caption first. Unique names of this engine are
-    /// built from keys, so a name may also be a key.
+    /// Matches a `&[key]` by key, and a name by caption first. A name that is no caption may
+    /// still be a key, which clients that kept key-based names rely on.
     fn find_segment(self, segment: &Segment) -> Option<&'a EvalMember> {
         let mut by_key = None;
         for member in self {
